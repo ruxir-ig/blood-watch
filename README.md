@@ -1,86 +1,68 @@
 # blood-watch
 
-Runs a command again and again and shows its latest output. It can highlight what
-changed since the previous run, and exit when something changes. For Linux, written
-in [Blood](https://github.com/anomalyco/blood).
-
-## Examples
+Run a command on a timer, highlight changes, or stop as soon as the output changes. Use `--count` for a fixed number of samples, even in a script.
 
 ```sh
-blood-watch nvidia-smi                      # every 2 seconds
-blood-watch -d -n 1 docker ps               # every second, highlight changes
-blood-watch -n 0.5 -t cat /proc/loadavg     # twice a second, no header
-blood-watch sh -c 'ls | wc -l'              # pipes and globs need a shell
-blood-watch -g -n 5 git ls-remote origin && echo "someone pushed"
-blood-watch -e -n 10 curl -fsS localhost:8080/health   # until it fails
-blood-watch -n 60 --count 5 uptime > uptime.log
+make build
+./blood-watch -n 0.5 -d --count 10 cat /proc/loadavg
 ```
 
-Press Ctrl+C to stop.
+Build on Linux with Blood 0.0.25, Clang and Make. Run `make test` with Python 3.11 or newer. `BLOOD_JOBS` defaults to 2.
 
-## Options
+## Three ways to use it
 
-| Option | Meaning |
+```sh
+# Wait for a change in the working tree, checking at most 30 times
+./blood-watch -g --count 30 git status --porcelain
+
+# Capture five samples as plain text
+./blood-watch -n 1 --count 5 uptime > uptime.log
+
+# Re-evaluate a pipeline on every run
+./blood-watch sh -c 'ls | wc -l'
+```
+
+Arguments pass directly to the command. Your shell expands `*` and `$HOME` once before the watcher starts. To expand them again each time, use `sh -c` as above. Put watcher options first. Everything after the command belongs to it. Use `--` before a command name that starts with a dash.
+
+| Option | What happens |
 |---|---|
-| `-n`, `--interval SECONDS` | Pause between runs, 0.1 or more. The default is 2. |
-| `-d`, `--differences` | Highlight the characters that changed since the previous run. |
-| `-g`, `--chgexit` | Exit when the output differs from the previous run. |
-| `-e`, `--errexit` | Exit when the command fails, with its status. |
+| `-n`, `--interval SECONDS` | Wait after each command finishes. Default 2 seconds, minimum 0.1. Runs never overlap. |
+| `-d`, `--differences` | Highlight characters that changed since the last run. |
+| `-g`, `--chgexit` | Stop when the captured output changes. |
+| `-e`, `--errexit` | Stop on the first command failure. |
 | `-t`, `--no-title` | Hide the header. |
 | `--count N` | Stop after N runs. |
-| `-h`, `--help` | Show the help. |
+| `-h`, `--help` | Print usage. |
 
-Options go before the command. Everything after it belongs to the command, so
-`blood-watch ls -l` works. Put `--` in front of a command that starts with a dash.
+## How much does a redraw cost?
 
-## Behavior
+![One changing counter sent 1,501 bytes through blood-watch and 267 through watch over 19 updates.](docs/benchmark.png)
 
-- **No second shell.** Your own shell expands the command line first, as for any program:
-  `blood-watch echo $HOME` and `blood-watch ls *` receive the expanded words, once. blood-watch
-  then passes those words on byte for byte, so `blood-watch printf '%s\n' '$HOME'` prints a
-  literal `$HOME`. To expand something on every run, quote it for a shell of its own:
-  `blood-watch sh -c 'ls *.log'`.
-- **Runs never overlap.** The pause starts when the command exits. The previous output
-  stays on screen while a slow command runs.
-- **Only changed rows are sent** to the terminal. A resize redraws the last output
-  without running the command again.
-- **After `-g`, `-e` or `--count`** the last output stays on the normal screen. After
-  Ctrl+C the terminal is as it was before.
-- **When standard output is a file or a pipe**, each run's output is written unchanged,
-  with no header. A missing final newline is added.
-- **Nothing is left running.** On exit, the command and its process group get SIGTERM, and
-  SIGKILL half a second later. Background processes that a finished command left in its
-  group are killed too. A daemon that starts its own session survives.
+A changing digit makes `blood-watch` redraw its row. The system `watch` can update a smaller part of the screen. If terminal traffic matters, especially over SSH, the system tool has a clear advantage here.
 
-| Exit status | Meaning |
+| Changes in a 16-row display | blood-watch | procps-ng watch 4.0.8 |
+|---|---:|---:|
+| No changes | 0 B | 0 B |
+| One counter | 1,501 B | 267 B |
+| All 16 counters | 24,149 B | 2,140 B |
+
+Each cell is the median number of bytes sent across 19 updates after the initial screen, over eight paired runs on CachyOS with a Core i7-13620H. Both programs ran the same command directly with `-n 0.1 -t` in a 90×24 pseudo-terminal using `TERM=xterm-256color`. The system command also used `-x`. Both averaged about 102 ms between samples. These counts measure terminal output before compression.
+
+## Screen and process behavior
+
+- The last frame stays visible while the command runs. Resizing redraws that frame. Ctrl+C restores the previous screen. A planned stop with `--count`, `-e` or `-g` leaves the last result visible.
+- The terminal view strips escape sequences and clips long lines and extra rows. Some combined emoji may occupy unexpected widths. `-g` compares even the hidden content, up to the 16 MiB capture limit per run.
+- When stdout is redirected, each run prints without a header. A missing final newline is added.
+- The child has no terminal and reads from `/dev/null`. Interactive prompts will fail. On shutdown the watcher signals the command’s process group with SIGTERM, then SIGKILL after half a second. A process that starts its own session can survive. Killing the watcher itself with SIGKILL prevents cleanup. Use `reset` if the terminal needs repair.
+
+| Exit code | Meaning |
 |---|---|
-| status of the last run | `--count` was reached, or `-e` saw a failure |
+| Last command’s status | `--count` completed or `-e` detected a failure |
 | 0 | `-g` saw a change |
-| 124 | `--count` was reached with `-g`, and nothing changed |
-| 126, 127 | the command can't be run, or wasn't found |
-| 128 + N | signal N ended blood-watch, such as 130 for Ctrl+C |
-| 141 | the reader of the output went away |
-| 1, 2 | system error, wrong usage |
+| 124 | `-g` reached the count limit without a change |
+| 126 or 127 | Cannot execute the command or cannot find it |
+| 128 + signal | Interrupted, including 130 for Ctrl+C |
+| 141 | Output reader closed the pipe |
+| 1 or 2 | System error or bad usage |
 
-## Limitations
-
-- Colors and other escape sequences in the output are removed on a terminal.
-- Long lines are cut at the edge, and output below the last row isn't shown. There is
-  no scrolling. `-g` still compares all of it.
-- Only the first 16 MiB of each run are kept and compared.
-- The command has no terminal and no input: standard input is `/dev/null`. It can't ask
-  for a password, so use `sudo blood-watch command` instead of `blood-watch sudo command`.
-- If blood-watch itself is killed with SIGKILL, it can't restore the terminal or stop the
-  command. `reset` repairs the terminal.
-- Emoji made of several characters may take a different width than expected.
-
-## Build and test
-
-Building needs Blood 0.0.25 and Clang. The tests also need Python 3.11 or later.
-
-```sh
-make build    # writes ./blood-watch
-make test     # unit tests in src/, then tests of the program in tests/
-```
-
-`BLOOD_JOBS` is 2 unless you set it.
+[Measurement details](docs/measurements.json) · [Blood compiler](https://github.com/anomalyco/blood)
