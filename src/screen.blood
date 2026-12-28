@@ -5,6 +5,9 @@ const TCSETSF: u64 = 0x5404
 /// `c_lflag` starts at byte 12 of the kernel's `struct termios`, and ECHO is in its first byte.
 const LFLAG: u64 = 12
 const ECHO: u8 = 8
+/// `c_oflag` starts at byte 4. Without OPOST a newline only moves the cursor down.
+const OFLAG: u64 = 4
+const OPOST: u8 = 1
 
 /// What the terminal shows: a header, a blank row and the last output. When standard output is no
 /// terminal, `active` is false and nothing is drawn.
@@ -21,6 +24,7 @@ pub struct Screen {
     ran: bool = false
     /// The rows that the terminal shows.
     painted: Vec<std.bytes.Bytes> = []
+    cursor: Option<Cursor> = .None
     /// Terminal settings to put back.
     saved: Option<std.os.SockValue> = .None
 }
@@ -45,10 +49,12 @@ pub fn Screen.enter(mut scr: Screen) needs { std.os.Libc } fails { std.os.Errno 
     let _ = std.os.Libc.ioctl(1, TCGETS, mut mode)?
     scr.saved = .Some(mode)
     mode.bytes[LFLAG] = mode.bytes[LFLAG] & ~ECHO
+    mode.bytes[OFLAG] = mode.bytes[OFLAG] & ~OPOST
     let _ = std.os.Libc.ioctl(1, TCSETSF, mut mode)?
     // Autowrap is off so that a character the terminal draws wider than we think stays on its row.
     std.os.write_raw_all(1, std.bytes.of_str("\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[2J"))?
     scr.painted.clear()
+    scr.cursor = .None
 }
 
 /// Puts the terminal back. Errors are ignored: the terminal may be gone.
@@ -85,6 +91,7 @@ pub fn Screen.refresh(mut scr: Screen, mut s: Signals) needs { std.os.Libc, std.
     if s.resized {
         s.resized = false
         scr.painted.clear()
+        scr.cursor = .None
         if scr.active { s.write_out(std.bytes.of_str("\x1b[2J"))? }
         scr.paint(mut s)?
     }
@@ -95,10 +102,12 @@ pub fn Screen.paint(mut scr: Screen, mut s: Signals) needs { std.os.Libc, std.os
     if !scr.active { return }
     let size = std.os.term_winsize(1)?
     let cols = if size.cols == 0 { 80 } else { size.cols.to_u64() }
-    let frame = scr.rows(if size.rows == 0 { 24 } else { size.rows.to_u64() }, cols)
-    let out = redraw(scr.painted, frame, cols)
+    let height = if size.rows == 0 { 24 } else { size.rows.to_u64() }
+    let frame = scr.rows(height, cols)
+    let pen = redraw(scr.painted, frame, height, cols, scr.cursor)
     scr.painted = move frame
-    s.write_out(out.view_of())?
+    scr.cursor = pen.at
+    s.write_out(pen.out.view_of())?
 }
 
 /// A row without highlights. Skips the work per character when the part that fits is plain ASCII,

@@ -3,6 +3,7 @@ import fcntl
 import os
 from pathlib import Path
 import pty
+from random import Random
 import re
 import select
 import signal
@@ -35,12 +36,15 @@ def controlling_terminal():
     fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
 
-def screen(data, cols=80):
-    """Replay cursor positioning, line erasure and SGR in the alternate screen."""
+def screen(data, height=24, cols=80):
+    """Replay cursor and line moves, line erasure and SGR in the alternate screen."""
     rows = {}
     row = col = 1
     reverse = False
-    for part in re.split(r'(\033\[[0-?]*[ -/]*[@-~])', data.decode(errors='replace')):
+    for part in re.split(r'(\033\[[0-?]*[ -/]*[@-~]|\033M)', data.decode(errors='replace')):
+        if part == '\033M':
+            row -= 1
+            continue
         if part.startswith('\033['):
             if part.startswith('\033[?'):
                 continue
@@ -48,6 +52,17 @@ def screen(data, cols=80):
             op = part[-1]
             if op in 'Hf':
                 row, col = args[0] or 1, (args + [1])[1] or 1
+            elif op in 'ML':
+                # Rows from the cursor on move up into deleted lines, or down after inserted ones.
+                by = (args[0] or 1) * (1 if op == 'M' else -1)
+                rows = {r if r < row else r - by: line for r, line in rows.items()
+                        if r < row or row <= r - by <= height}
+                if col != 1:
+                    col = None  # Terminals differ about the column, so drawing here must fail.
+            elif op == 'G':
+                col = args[0] or 1
+            elif op == 'A':
+                row -= args[0] or 1
             elif op == 'B':
                 row += args[0] or 1
             elif op == 'C':
@@ -68,6 +83,8 @@ def screen(data, cols=80):
                 col = 1
             elif ch == '\b':
                 col = max(1, col - 1)
+            elif ch == '\n' and row == height:
+                rows = {r - 1: line for r, line in rows.items() if r > 1}
             elif ch == '\n':
                 row += 1
             elif unicodedata.combining(ch):
@@ -164,7 +181,7 @@ class CLI(unittest.TestCase):
         self.assertNotIn(ENTER, after)
         if replay:
             self.assertIn(replay, after)
-        return screen(before, termios.tcgetwinsize(self.slave)[1]), before, after
+        return screen(before, *termios.tcgetwinsize(self.slave)), before, after
 
     def lines(self):
         return self.log.read_text().splitlines() if self.log.exists() else []
@@ -291,7 +308,7 @@ for tag in build queue tests; do echo "$tag $n passed"; done"""
 
     def play(self, frames, *args, size=(8, 30)):
         """Shows each frame once and returns the final screen and the bytes that led to it."""
-        self.log.with_name('frames').mkdir()
+        self.log.with_name('frames').mkdir(exist_ok=True)
         for i, frame in enumerate(frames, 1):
             (self.log.with_name('frames') / str(i)).write_text(frame)
         code = 'echo x >> "$RUN_LOG"; cat "$(dirname "$RUN_LOG")/frames/$(wc -l < "$RUN_LOG")"'
@@ -328,6 +345,47 @@ for tag in build queue tests; do echo "$tag $n passed"; done"""
         self.assertEqual([rows[i][0] for i in range(1, 5)], ['worker 3 is running'] * 4)
         self.assertEqual([i for i, on in enumerate(rows[4][1]) if on], [7])
         self.assertEqual(raw.count(b'running'), 4)
+
+    def test_log_lines_are_sent_once(self):
+        log = [f'{i:02} ' + 'entry' * (i % 4 + 1) for i in range(40)]
+        frames = ['\n'.join(log[i:i + 7]) + '\n' for i in range(12)]
+        for args, height in ((), 7), ((), 9), (('-d',), 9):
+            with self.subTest(args=args, height=height):
+                self.log.unlink(missing_ok=True)
+                rows, raw = self.play(frames, *args, size=(height, 30))
+                self.assertEqual([rows[i][0] for i in range(1, 8)], log[11:18])
+                self.assertEqual(raw.count(b'17 '), 0 if args else 1)
+                self.assertLess(len(raw), 1200 if args else 500)
+
+    def test_moved_lines_end_like_a_fresh_screen(self):
+        random = Random(4)
+        def line():
+            return ''.join(random.choice('ab 01é界') for _ in range(random.randrange(24)))
+        rows = [line() for _ in range(8)]
+        frames = []
+        for _ in range(16):
+            start, end = sorted(random.sample(range(9), 2))
+            by = random.randrange(1, 3)
+            part = rows[start:end]
+            part = part[by:] + [line()] * by if random.random() < .5 else [line()] * by + part[:-by]
+            rows = (rows[:start] + part + rows[end:])[:8]
+            frames.append('\n'.join(rows) + '\n')
+        for args in (), ('-d',):
+            with self.subTest(args=args):
+                self.log.unlink(missing_ok=True)
+                shown, _ = self.play(frames, *args, size=(8, 24))
+                self.assertEqual([shown.get(i, ('',))[0] for i in range(1, 9)],
+                                 [(row + [''])[0].rstrip() for row in [r.splitlines() for r in rows]])
+
+    def test_log_with_header(self):
+        self.start('-n0.1', '--count=6', 'sh', '-c',
+                   'echo x >> "$RUN_LOG"; n=$(wc -l < "$RUN_LOG"); seq -f "a long log line %g" $n $((n+9))',
+                   tty=True, size=(8, 40))
+        rows, raw, _ = self.finish()
+        self.assertRegex(rows[1][0], r'^Every 0\.1s: sh -c .*\d\d:\d\d:\d\d$')
+        self.assertEqual([rows.get(i, ('',))[0] for i in range(2, 9)],
+                         [''] + [f'a long log line {i}' for i in range(6, 12)])
+        self.assertLessEqual(raw.count(b'a long log line'), 6 + 5)
 
     def test_update_after_resize(self):
         code = 'echo x >> "$RUN_LOG"; printf "abcdefgh %03d tail\\n" $(wc -l < "$RUN_LOG")'

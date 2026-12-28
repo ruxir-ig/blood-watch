@@ -8,25 +8,154 @@ struct Cell { start: u64, end: u64, reverse: bool }
 /// Where the cursor is. `col` is `.None` when terminals may disagree about it: after a character in
 /// the last column, and after text of uncertain width.
 @derive(Copy)
-struct Cursor { row: u64, col: Option<u64> }
+pub struct Cursor { row: u64, col: Option<u64> }
 
-/// The terminal input that turns the `painted` rows into `frame`, on a screen `cols` wide.
-pub fn redraw(painted: Vec<std.bytes.Bytes>, frame: Vec<std.bytes.Bytes>, cols: u64) -> std.bytes.Bytes {
-    let pen = Pen { cols }
-    for i in 0..std.num.max(frame.len(), painted.len()) {
-        let row: [u8] = if i < frame.len() { frame[i].view_of() } else { [] }
-        let shown: [u8] = if i < painted.len() { painted[i].view_of() } else { [] }
-        if row != shown { pen.row(i, row, shown) }
+/// Draws `frame` on a screen that shows the `painted` rows, `height` by `cols`. The result holds the
+/// terminal input and where it leaves the cursor, which was `at` before.
+pub fn redraw(painted: Vec<std.bytes.Bytes>, frame: Vec<std.bytes.Bytes>, height: u64, cols: u64, at: Option<Cursor>) -> Pen {
+    let best = Pen { cols, at }
+    best.rows(painted, frame)
+    // Moving a line and filling the gap would take at least this much.
+    if best.out.len() < 8 { return best }
+    // Lines may have moved, as in a log or a list. Move them on the terminal when that is shorter.
+    let moved = Pen { cols, at }
+    let shown = painted.clone()
+    for _ in 0..4 {
+        let .Some(shift) = find_shift(shown, frame) else { break }
+        let found: Option<(Pen, Vec<std.bytes.Bytes>)> = .None
+        for way in [Way.Plain, .Hold, .Bottom] {
+            if way == .Bottom && (shift.start > 0 || shift.up < 0) { continue }
+            let pen = moved.clone()
+            let after = pen.shift(shown, shift, way, height)
+            let whole = pen.clone()
+            whole.rows(after, frame)
+            if whole.out.len() < best.out.len() {
+                best = move whole
+                found = .Some((move pen, move after))
+            }
+        }
+        let .Some((pen, after)) = found else { break }
+        moved = pen
+        shown = after
     }
-    pen.reverse(false)
-    pen.out
+    best
 }
 
-struct Pen {
+pub struct Pen {
     cols: u64
     out: std.bytes.Bytes = std.bytes.Bytes.new()
     at: Option<Cursor> = .None
     on: bool = false
+}
+
+/// Rows `start..end` of the new frame that were `up` rows lower before, or higher when negative.
+@derive(Copy)
+struct Shift { start: u64, end: u64, up: i64 }
+
+/// How to move lines: rows after them move along, or stay in place, or the whole screen scrolls.
+@derive(Copy, std.Eq)
+enum Way { Plain, Hold, Bottom }
+
+/// How many bytes and rows one search for moved lines may compare, so that it stays quick on a huge screen.
+/// Enough for shifts of any size on 39 full rows of 80 columns.
+const SEARCH: u64 = 256_000
+
+/// The shift that saves the most text, of those within reach.
+priv fn find_shift(shown: Vec<std.bytes.Bytes>, frame: Vec<std.bytes.Bytes>) -> Option<Shift> {
+    let best: Option<Shift> = .None
+    let most: i64 = 0
+    let count = shown.len().to_i64()
+    let kept: Vec<i64> = []
+    let size: u64 = 1
+    for i in 0..frame.len() {
+        // A blank row takes work too.
+        size += frame[i].len() + 1
+        kept.push(if i < shown.len() { alike(frame[i].view_of(), shown[i].view_of()) } else { 0 })
+    }
+    // Both directions, and always at least one line.
+    let reach = std.num.max(SEARCH / size / 2, 1).to_i64()
+    for up in std.num.max(1 - frame.len().to_i64(), 0 - reach)..std.num.min(count, reach + 1) {
+        if up == 0 { continue }
+        // The run of rows with the largest sum.
+        let sum: i64 = 0
+        let start: u64 = 0
+        for i in 0..frame.len() {
+            let from = i.to_i64() + up
+            if from >= 0 && from < count { sum += alike(frame[i].view_of(), shown[from.to_u64()].view_of()) }
+            sum -= kept[i]
+            if from < 0 || from >= count || sum <= 0 {
+                sum = 0
+                start = i + 1
+            } else if sum > most {
+                most = sum
+                best = .Some(Shift { start, end: i + 1, up })
+            }
+        }
+    }
+    best
+}
+
+/// How many bytes of `a` are in the same place in `b`.
+priv fn alike(a: [u8], b: [u8]) -> i64 {
+    if a == b { return a.len().to_i64() }
+    let count: i64 = 0
+    for i in 0..std.num.min(a.len(), b.len()) { if a[i] == b[i] { count += 1 } }
+    count
+}
+
+/// Moves lines on the terminal and returns the rows it then shows.
+priv fn Pen.shift(mut p: Pen, shown: Vec<std.bytes.Bytes>, s: Shift, way: Way, height: u64) -> Vec<std.bytes.Bytes> {
+    if s.up > 0 {
+        let by = s.up.to_u64()
+        if way == .Bottom {
+            p.go(height - 1, 0)
+            for _ in 0..by { p.out.push_str("\n") }
+            return without(shown, 0, by)
+        }
+        let rows = p.delete_lines(shown, s.start, by)
+        if way == .Hold { p.insert_lines(rows, s.end, by, height) } else { rows }
+    } else {
+        let by = (0 - s.up).to_u64()
+        let rows = if way == .Hold { p.delete_lines(shown, s.end - by, by) } else { shown.clone() }
+        p.insert_lines(rows, s.start - by, by, height)
+    }
+}
+
+priv fn Pen.delete_lines(mut p: Pen, rows: Vec<std.bytes.Bytes>, at: u64, by: u64) -> Vec<std.bytes.Bytes> {
+    p.go(at, 0)
+    p.out.push_str(times("M", by))
+    without(rows, at, by)
+}
+
+priv fn without(rows: Vec<std.bytes.Bytes>, at: u64, by: u64) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    for i in 0..rows.len() { if i < at || i >= at + by { out.push(rows[i].clone()) } }
+    out
+}
+
+/// Lines pushed past the last row of the screen are gone.
+priv fn Pen.insert_lines(mut p: Pen, rows: Vec<std.bytes.Bytes>, at: u64, by: u64, height: u64) -> Vec<std.bytes.Bytes> {
+    p.go(at, 0)
+    p.out.push_str(times("L", by))
+    let out: Vec<std.bytes.Bytes> = []
+    for i in 0..std.num.min(std.num.max(rows.len(), at) + by, height) {
+        if i >= at && i < at + by {
+            out.push(std.bytes.Bytes.new())
+        } else {
+            let from = if i < at { i } else { i - by }
+            out.push(if from < rows.len() { rows[from].clone() } else { std.bytes.Bytes.new() })
+        }
+    }
+    out
+}
+
+priv fn Pen.rows(mut p: Pen, painted: Vec<std.bytes.Bytes>, frame: Vec<std.bytes.Bytes>) {
+    for i in 0..std.num.max(frame.len(), painted.len()) {
+        let row: [u8] = if i < frame.len() { frame[i].view_of() } else { [] }
+        let shown: [u8] = if i < painted.len() { painted[i].view_of() } else { [] }
+        if row != shown { p.row(i, row, shown) }
+    }
+    p.reverse(false)
 }
 
 /// Draws the cells of row `i` that changed.
@@ -70,9 +199,11 @@ priv fn Pen.row(mut p: Pen, i: u64, row: [u8], shown: [u8]) {
 }
 
 priv fn Pen.reverse(mut p: Pen, on: bool) {
-    if p.on != on { p.out.push_str(if on { "\x1b[7m" } else { "\x1b[27m" }) }
+    if p.on != on { p.out.push_str(switch(on)) }
     p.on = on
 }
+
+priv fn switch(on: bool) -> str { if on { "\x1b[7m" } else { "\x1b[m" } }
 
 priv fn Pen.draw(mut p: Pen, row: [u8], cell: Cell) {
     if cell.start == cell.end { return }
@@ -85,12 +216,20 @@ priv fn Pen.erase(mut p: Pen) {
     p.out.push_str("\x1b[K")
 }
 
-/// Moves to a column of `row`. Repeats a few unchanged cells when that is no longer than a move.
+/// Moves to a column of `row`. Repeats the unchanged cells before it when that is no longer than a
+/// move, counting the switches of reverse video.
 priv fn Pen.go_over(mut p: Pen, i: u64, col: u64, row: [u8], cells: Vec<Cell>) {
-    if p.at is .Some(at) && at.row == i && at.col is .Some(from) && from <= col && col - from <= 4 {
-        let same = true
-        for c in from..col { same = same && cells[c].reverse == p.on }
-        if same {
+    if p.at is .Some(at) && at.row == i && at.col is .Some(from) && from <= col && col - from <= 8 {
+        let repeat: u64 = 0
+        let on = p.on
+        for c in from..col + 1 {
+            if cells[c].reverse != on { repeat += switch(!on).len() }
+            on = cells[c].reverse
+            if c < col { repeat += cells[c].end - cells[c].start }
+        }
+        let skip = times("C", col - from).len()
+        if p.on != on { skip += switch(on).len() }
+        if repeat <= skip {
             for c in from..col { p.draw(row, cells[c]) }
             return
         }
@@ -100,30 +239,51 @@ priv fn Pen.go_over(mut p: Pen, i: u64, col: u64, row: [u8], cells: Vec<Cell>) {
 
 /// Moves the cursor with the shortest sequence that does not depend on an uncertain column.
 priv fn Pen.go(mut p: Pen, row: u64, col: u64) {
-    let best = if col == 0 { "\x1b[${row + 1}H" } else { "\x1b[${row + 1};${col + 1}H" }
-    if p.at is .Some(at) && row >= at.row {
-        let down = row - at.row
-        if col == 0 && down < 2 {
-            best = if down == 0 { "\r" } else { "\r\n" }
-        } else if at.col is .Some(from) {
-            let step = match down { 0 => "", 1 => "\x1b[B", _ => "\x1b[${down}B" }
-            if col > from {
-                step.push(if col - from == 1 { "\x1b[C" } else { "\x1b[${col - from}C" })
-            } else if from - col < 4 {
-                for _ in col..from { step.push("\x08") }
-            } else {
-                step.push("\x1b[${from - col}D")
-            }
-            if step.len() < best.len() { best = step }
+    let best = if col > 0 {
+        "\x1b[${row + 1};${col + 1}H"
+    } else if row > 0 {
+        "\x1b[${row + 1}H"
+    } else {
+        "\x1b[H"
+    }
+    if p.at is .Some(at) {
+        let step = if row > at.row + 3 {
+            times("B", row - at.row)
+        } else if row >= at.row {
+            // Output processing is off, so this keeps the column.
+            "\n".repeat(row - at.row)
+        } else if row + 1 == at.row {
+            "\x1bM"
+        } else {
+            times("A", at.row - row)
         }
+        let across = if col == 0 { "\r" } else { "\x1b[${col + 1}G" }
+        if at.col is .Some(from) {
+            let by = if col >= from {
+                times("C", col - from)
+            } else if from - col < 4 {
+                "\x08".repeat(from - col)
+            } else {
+                times("D", from - col)
+            }
+            if by.len() < across.len() { across = by }
+        }
+        step = "$across$step"
+        if step.len() < best.len() { best = step }
     }
     p.out.push_str(best)
     p.at = .Some(Cursor { row, col: .Some(col) })
 }
 
+/// The control sequence that does `what` `n` times.
+priv fn times(what: str, n: u64) -> str {
+    match n { 0 => "", 1 => "\x1b[$what", _ => "\x1b[$n$what" }
+}
+
 /// Whether column `c` of a row looks as it did.
 priv fn same(row: [u8], new: Vec<Cell>, shown: [u8], old: Vec<Cell>, c: u64) -> bool {
-    c < old.len() && new[c].reverse == old[c].reverse
+    if c >= old.len() { return !new[c].reverse && row[new[c].start..new[c].end] == [32] }
+    new[c].reverse == old[c].reverse
         && row[new[c].start..new[c].end] == shown[old[c].start..old[c].end]
 }
 

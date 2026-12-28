@@ -96,39 +96,84 @@ test "a run is compared with the one before" {
 
 /// What `redraw` sends to turn one row into another.
 priv fn change(before: str, now: str, cols: u64) -> str {
-    redraw([std.bytes.Bytes.from_vec(std.bytes.of_str(before))], [std.bytes.Bytes.from_vec(std.bytes.of_str(now))], cols).to_str() ?? "?"
+    redraw([std.bytes.Bytes.from_vec(std.bytes.of_str(before))], [std.bytes.Bytes.from_vec(std.bytes.of_str(now))], 24, cols, .None).out.to_str() ?? "?"
 }
 
 test "only changed cells are sent" {
     assert change("job 09 ok", "job 10 ok", 20) == "\x1b[1;5H10"
     assert change("same", "same", 20) == ""
     // A short gap is repeated and a long one is skipped.
-    assert change("1 out of 3", "2 out of 4", 20) == "\x1b[1H2\x1b[8C4"
-    assert change("1 / 3", "2 / 4", 20) == "\x1b[1H2 / 4"
+    assert change("1 out of 3", "2 out of 4", 20) == "\x1b[H2\x1b[8C4"
+    assert change("1 / 3", "2 / 4", 20) == "\x1b[H2 / 4"
     // Only the end changes.
     assert change("older", "old", 20) == "\x1b[1;4H\x1b[K"
-    assert change("9", "", 20) == "\x1b[1H\x1b[K"
-    assert change("", "new", 20) == "\x1b[1Hnew"
+    assert change("9", "", 20) == "\x1b[H\x1b[K"
+    assert change("", "new", 20) == "\x1b[Hnew"
     // A highlight that goes away is a change too.
     assert change("a\x1b[7mb\x1b[27mc", "abc", 20) == "\x1b[1;2Hb"
-    assert change("abc", "a\x1b[7mX\x1b[27mc", 20) == "\x1b[1;2H\x1b[7mX\x1b[27m"
+    assert change("abc", "a\x1b[7mX\x1b[27mc", 20) == "\x1b[1;2H\x1b[7mX\x1b[m"
 }
 
 test "characters of uncertain width are redrawn to the end of the row" {
     assert change("é界 1", "é界 2", 20) == "\x1b[1;5H2"
-    assert change("世x", "界x", 20) == "\x1b[1H界"
-    assert change("界", "ab", 20) == "\x1b[1Hab"
+    assert change("世x", "界x", 20) == "\x1b[H界"
+    assert change("界", "ab", 20) == "\x1b[Hab"
     assert change("a🚀 1 ok", "a🚀 2 ok", 20) == "\x1b[1;2H🚀 2 ok\x1b[K"
-    assert change("ae\u{301}", "be\u{301}", 20) == "\x1b[1Hbe\u{301}\x1b[K"
+    assert change("ae\u{301}", "be\u{301}", 20) == "\x1b[Hbe\u{301}\x1b[K"
     // Nothing that comes before them needs it.
-    assert change("1 ok 🚀", "2 ok 🚀", 20) == "\x1b[1H2"
+    assert change("1 ok 🚀", "2 ok 🚀", 20) == "\x1b[H2"
 }
 
 test "rows are reached without relying on the last column" {
     let old = rows_of(["a1", "b1", "c1"])
-    assert redraw(old, rows_of(["a2", "b2", "c2"]), 9).to_str()? == "\x1b[1;2H2\x1b[B\x082\x1b[B\x082"
-    assert redraw(old, rows_of(["a2", "b2", "c2"]), 2).to_str()? == "\x1b[1;2H2\x1b[2;2H2\x1b[3;2H2"
-    assert redraw([], rows_of(["ab", "cd"]), 2).to_str()? == "\x1b[1Hab\r\ncd"
+    assert redraw(old, rows_of(["a2", "b2", "c2"]), 24, 9, .None).out.to_str()? == "\x1b[1;2H2\x08\n2\x08\n2"
+    assert redraw(old, rows_of(["a2", "b2", "c2"]), 24, 2, .None).out.to_str()? == "\x1b[1;2H2\x1b[2G\n2\x1b[2G\n2"
+    assert redraw([], rows_of(["ab", "cd"]), 24, 2, .None).out.to_str()? == "\x1b[Hab\r\ncd"
+}
+
+/// What `redraw` sends on a screen of `height` rows, with the cursor after the last line.
+priv fn moves(before: str, now: str, height: u64) -> str {
+    let old = rows_of(before.split(","))
+    let at = Cursor { row: old.len() - 1, col: .Some(3) }
+    redraw(old, rows_of(now.split(",")), height, 20, .Some(at)).out.to_str() ?? "?"
+}
+
+test "lines that moved are not sent again" {
+    // A log that fills the screen, one that does not, and one with its newest line first.
+    assert moves("one,two,six,ten,old", "two,six,ten,old,new", 5) == "\r\nnew"
+    assert moves("one,two,six,ten,old", "two,six,ten,old,new", 24) == "\x1b[H\x1b[M\x1b[5Hnew"
+    assert moves("one,two,six,ten", "new,one,two,six,ten", 24) == "\x1b[H\x1b[Lnew"
+    assert moves("one,two,six,ten,old", "new,one,two,six,ten", 5) == "\x1b[H\x1b[Lnew"
+    // A line that goes away, and lines that move between others that stay.
+    assert moves("head,two,six,ten,old", "head,six,ten,old", 24) == "\x1b[2H\x1b[M"
+    assert moves("head,two,six,ten,foot", "head,six,ten,new,foot", 24) == "\x1b[2H\x1b[M\n\n\x1b[Lnew"
+    // Lines that change a little on the way.
+    assert moves("job 11 up 1s,job 22 up 1s,job 33 up 1s", "job 22 up 2s,job 33 up 2s", 24)
+        == "\x1b[H\x1b[M\x1b[11G2\x08\n2"
+}
+
+test "moving lines is not worth it for a small change" {
+    assert moves("1,2", "2,3", 24) == "\x1b[H2\r\n3"
+    assert moves("same,same,same", "same,same,same", 24) == ""
+}
+
+test "many blank rows do not slow down the search" {
+    let old: Vec<std.bytes.Bytes> = []
+    for _ in 0..60_000 { old.push(std.bytes.Bytes.new()) }
+    let new = old.clone()
+    new.push(std.bytes.Bytes.from_vec(std.bytes.of_str("one change")))
+    let started = std.perf.now_ns()
+    assert redraw(old, new, 65_535, 80, .None).out.to_str()? == "\x1b[60001Hone change"
+    // Trying every shift would take minutes.
+    assert std.perf.now_ns() - started < 5_000_000_000
+}
+
+test "a huge screen only limits how far lines are found" {
+    let old: Vec<std.bytes.Bytes> = []
+    for i in 0..402 { old.push(std.bytes.Bytes.from_vec(std.bytes.of_str("line $i ${"x".repeat(400)}"))) }
+    let first = old[0..400].to_vec()
+    let next = old[1..401].to_vec()
+    assert redraw(first, next, 400, 500, .None).out.len() < 420
 }
 
 priv fn rows_of(rows: Vec<str>) -> Vec<std.bytes.Bytes> {
