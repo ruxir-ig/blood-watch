@@ -36,17 +36,21 @@ Arguments pass directly to the command. Your shell expands `*` and `$HOME` once 
 
 ## How much does a redraw cost?
 
-![One changing counter sent 1,501 bytes through blood-watch and 267 through watch over 19 updates.](docs/benchmark.png)
+![One counter over 19 updates used 153 bytes in blood-watch and 267 bytes in watch.](docs/benchmark.png)
 
-A changing digit makes `blood-watch` redraw its row. The system `watch` can update a smaller part of the screen. If terminal traffic matters, especially over SSH, the system tool has a clear advantage here.
+When a counter changes from `008` to `009`, `blood-watch` can send just the new digit and its position. This works for fixed-width, plain ASCII rows. The renderer tracks highlighting and wide characters. Where terminal widths are uncertain, it redraws the rest of the line from a known position.
 
 | Changes in a 16-row display | blood-watch | procps-ng watch 4.0.8 |
 |---|---:|---:|
 | No changes | 0 B | 0 B |
-| One counter | 1,501 B | 267 B |
-| All 16 counters | 24,149 B | 2,140 B |
+| One counter | 153 B | 267 B |
+| All 16 counters | 1,608 B | 2,140 B |
 
-Each cell is the median number of bytes sent across 19 updates after the initial screen, over eight paired runs on CachyOS with a Core i7-13620H. Both programs ran the same command directly with `-n 0.1 -t` in a 90×24 pseudo-terminal using `TERM=xterm-256color`. The system command also used `-x`. Both averaged about 102 ms between samples. These counts measure terminal output before compression.
+The table gives median bytes sent over 19 updates after the first frame. One counter took 43% fewer bytes than stock watch. Including the first frame, the totals were 1,345 and 1,527 bytes respectively. The display updated about every 102 ms in both programs. The Blood process used more resident memory.
+
+I ran eight pairs per case in a 90×24 pseudo-terminal with `TERM=xterm-256color`, on CachyOS with a Core i7-13620H. Both programs ran the same 16-line ASCII command directly with `-n 0.1 -t`. Stock watch also used `-x`. After timing, I replayed the output in libvterm and checked all 16 rows of every frame. All 960 frames matched. The byte counts measure terminal traffic before compression.
+
+Two extra pairs per scenario showed where this helps. With `-d` and all 16 counters changing, the port sent 1,945 bytes against 2,719 for stock watch. A scrolling log went the other way, with 7,551 bytes against 1,653. If the entire display shifts up one line on each refresh, stock watch can scroll more efficiently. Terminals configured for double-width ambiguous characters may position some changes incorrectly.
 
 ## Screen and process behavior
 
