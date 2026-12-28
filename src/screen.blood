@@ -1,0 +1,153 @@
+namespace blood_watch
+
+const TCGETS: u64 = 0x5401
+const TCSETSF: u64 = 0x5404
+/// `c_lflag` starts at byte 12 of the kernel's `struct termios`, and ECHO is in its first byte.
+const LFLAG: u64 = 12
+const ECHO: u8 = 8
+
+/// What the terminal shows: a header, a blank row and the last output. When standard output is no
+/// terminal, `active` is false and nothing is drawn.
+pub struct Screen {
+    active: bool
+    differences: bool
+    /// The left part of the header, or `.None` without a header.
+    title: Option<str>
+    /// The right part of the header: a failed status and the time of the last run.
+    note: str = ""
+    output: std.bytes.Bytes = std.bytes.Bytes.new()
+    previous: Option<std.bytes.Bytes> = .None
+    /// Whether a run has finished, so that `output` is real.
+    ran: bool = false
+    /// The rows as last sent to the terminal.
+    painted: Vec<std.bytes.Bytes> = []
+    /// Terminal settings to put back.
+    saved: Option<std.os.SockValue> = .None
+}
+
+pub fn Screen.new(o: Options, active: bool) -> Screen {
+    let title: Option<str> = .None
+    if o.title {
+        let text = "Every ${o.interval}s:"
+        for word in o.command {
+            text.push(" ")
+            text.push(printable(word.view_of()))
+        }
+        title = .Some(text)
+    }
+    Screen { active, differences: o.differences, title }
+}
+
+/// Switches to the alternate screen, and stops typed keys from showing up on it.
+pub fn Screen.enter(mut scr: Screen) needs { std.os.Libc } fails { std.os.Errno } {
+    if !scr.active { return }
+    let mode = std.os.SockValue { bytes: [0; 128] }
+    let _ = std.os.Libc.ioctl(1, TCGETS, mut mode)?
+    scr.saved = .Some(mode)
+    mode.bytes[LFLAG] = mode.bytes[LFLAG] & ~ECHO
+    let _ = std.os.Libc.ioctl(1, TCSETSF, mut mode)?
+    // Autowrap is off so that a character the terminal draws wider than we think stays on its row.
+    std.os.write_raw_all(1, std.bytes.of_str("\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[2J"))?
+    scr.painted.clear()
+}
+
+/// Puts the terminal back. Errors are ignored: the terminal may be gone.
+pub fn Screen.leave(mut scr: Screen) needs { std.os.Libc } {
+    if scr.saved is .Some(mode) {
+        let was = mode
+        std.os.write_raw_all(1, std.bytes.of_str("\x1b[?7h\x1b[?25h\x1b[?1049l")) ?? ()
+        // TCSETSF also drops keys typed meanwhile, which would otherwise reach the shell.
+        let _ = std.os.Libc.ioctl(1, TCSETSF, mut was) ?? 0
+    }
+    scr.saved = .None
+}
+
+/// Takes the output of a finished run. Returns whether it differs from the run before.
+pub fn Screen.update(mut scr: Screen, move output: std.bytes.Bytes, note: str) -> bool {
+    let changed = scr.ran && scr.output.view_of() != output.view_of()
+    let old = std.mem.replace(mut scr.output, move output)
+    if scr.ran { scr.previous = .Some(old) }
+    scr.ran = true
+    scr.note = note.clone()
+    changed
+}
+
+/// Handles a resize or Ctrl+Z.
+pub fn Screen.refresh(mut scr: Screen, mut s: Signals) needs { std.os.Libc, std.os.EpollSys, std.sys.Process, std.sys.ProcSys } fails { std.os.Errno } {
+    if s.suspend {
+        s.suspend = false
+        scr.leave()
+        std.sys.Process.kill(std.sys.Process.pid().to_u64(), std.os.SIGSTOP)?
+        // `fg` resumes here.
+        scr.enter()?
+        s.resized = true
+    }
+    if s.resized {
+        s.resized = false
+        scr.painted.clear()
+        if scr.active { s.write_out(std.bytes.of_str("\x1b[2J"))? }
+        scr.paint(mut s)?
+    }
+}
+
+/// Sends the rows that differ from what the terminal already shows.
+pub fn Screen.paint(mut scr: Screen, mut s: Signals) needs { std.os.Libc, std.os.EpollSys } fails { std.os.Errno } {
+    if !scr.active { return }
+    let size = std.os.term_winsize(1)?
+    let cols = if size.cols == 0 { 80 } else { size.cols.to_u64() }
+    let frame = scr.rows(if size.rows == 0 { 24 } else { size.rows.to_u64() }, cols)
+    let out = std.bytes.Bytes.new()
+    for i in 0..std.num.max(frame.len(), scr.painted.len()) {
+        let row: [u8] = if i < frame.len() { frame[i].view_of() } else { [] }
+        let shown: [u8] = if i < scr.painted.len() { scr.painted[i].view_of() } else { [] }
+        if row == shown { continue }
+        out.push_str("\x1b[${i + 1};1H")
+        if row.is_empty() { out.push_str("\x1b[K") } else { out.push_bytes(row) }
+    }
+    scr.painted = frame
+    s.write_out(out.view_of())?
+}
+
+/// The whole screen, a row each, without blank rows at the end.
+pub fn Screen.rows(scr: Screen, height: u64, cols: u64) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    if scr.title is .Some(title) {
+        out.push(highlight(header(title, scr.note, cols), .None, cols))
+        if height > 1 { out.push(std.bytes.Bytes.new()) }
+    }
+    let room = height - std.num.min(out.len(), height)
+    let now = visible(scr.output.view_of(), room, cols)
+    let before: Option<Vec<Vec<str>>> = .None
+    if scr.differences && scr.previous is .Some(old) { before = .Some(visible(old.view_of(), room, cols)) }
+    let count = now.len()
+    if before is .Some(old) { count = std.num.max(count, old.len()) }
+    let blank: Vec<str> = []
+    for i in 0..count {
+        let row = if i < now.len() { now[i] } else { blank }
+        out.push(match before {
+            .Some(old) => highlight(row, .Some(if i < old.len() { old[i].clone() } else { [] }), cols),
+            .None => highlight(row, .None, cols),
+        })
+    }
+    out
+}
+
+/// The cells of the lines that fit.
+priv fn visible(output: [u8], height: u64, cols: u64) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    for line in lines(output, height) {
+        // Enough for a row of long characters, without decoding megabytes that don't fit.
+        let end = std.num.min(line.end, line.start + cols * 64 + 4096)
+        out.push(cells(printable(output[line.start..end]), cols))
+    }
+    out
+}
+
+/// `title` on the left and `note` on the right, which goes first when there is no room for both.
+priv fn header(title: str, note: str, cols: u64) -> Vec<str> {
+    if note.is_empty() || cols < note.len() + 20 { return cells(title, cols) }
+    let left = cells(title, cols - note.len() - 2)
+    while left.len() < cols - note.len() { left.push(" ") }
+    for c in cells(note, cols) { left.push(c.clone()) }
+    left
+}

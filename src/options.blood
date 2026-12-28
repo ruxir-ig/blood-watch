@@ -1,0 +1,114 @@
+namespace blood_watch
+
+pub struct Options {
+    /// The interval as typed, for the header.
+    interval: str = "2"
+    interval_ns: u64 = 2_000_000_000
+    differences: bool = false
+    until_change: bool = false
+    until_error: bool = false
+    title: bool = true
+    count: Option<u64> = .None
+    /// The program and its arguments, as the raw bytes the shell passed.
+    command: Vec<std.bytes.Bytes> = []
+}
+
+pub enum Request { Help, Watch { options: Options } }
+
+pub struct Usage { message: str }
+
+const MAX_SECONDS: f64 = 31536000.0
+
+/// Reads options up to `--` or the first word that isn't one. The rest is the command, untouched.
+pub fn parse(args: Vec<std.bytes.Bytes>) -> Request fails { Usage } {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let word = std.text.from_utf8_lossy(args[i].view_of())
+        if !word.starts_with("-") || word == "-" { break }
+        i = i + 1
+        if word == "--" { break }
+        if word.starts_with("--") {
+            let eq = word.find("=") ?? word.len()
+            let name = word[0..eq].clone()
+            let inline: Option<str> = if eq < word.len() { .Some(word[eq + 1..word.len()].clone()) } else { .None }
+            if name == "--interval" {
+                set_interval(mut o, value_of(args, mut i, inline, name)?)?
+                continue
+            }
+            if name == "--count" {
+                o.count = .Some(count_of(value_of(args, mut i, inline, name)?)?)
+                continue
+            }
+            let flag = match name {
+                "--help" => "h",
+                "--differences" => "d",
+                "--chgexit" => "g",
+                "--errexit" => "e",
+                "--no-title" => "t",
+                _ => fail Usage { message: "unknown option '$name'" },
+            }
+            if inline.is_some() { fail Usage { message: "option '$name' takes no value" } }
+            if set_flag(mut o, flag)? { return .Help }
+            continue
+        }
+        let at: u64 = 1
+        while at < word.len() {
+            let next = at + 1
+            while next < word.len() && !word.is_char_boundary(next) { next = next + 1 }
+            let flag = word[at..next].clone()
+            at = next
+            if flag == "n" {
+                let rest: Option<str> = if at < word.len() { .Some(word[at..word.len()].clone()) } else { .None }
+                set_interval(mut o, value_of(args, mut i, rest, "-n")?)?
+                break
+            }
+            if set_flag(mut o, flag)? { return .Help }
+        }
+    }
+    while i < args.len() {
+        o.command.push(args[i].clone())
+        i = i + 1
+    }
+    if o.command.is_empty() { fail Usage { message: "no command given" } }
+    .Watch { options: o }
+}
+
+/// Applies a flag without a value. Returns whether it asked for help.
+priv fn set_flag(mut o: Options, flag: str) -> bool fails { Usage } {
+    match flag {
+        "h" => return true,
+        "d" => { o.differences = true },
+        "g" => { o.until_change = true },
+        "e" => { o.until_error = true },
+        "t" => { o.title = false },
+        _ => fail Usage { message: "unknown option '-$flag'" },
+    }
+    false
+}
+
+priv fn value_of(args: Vec<std.bytes.Bytes>, mut i: u64, inline: Option<str>, name: str) -> str fails { Usage } {
+    if inline is .Some(v) { return v.clone() }
+    if i >= args.len() { fail Usage { message: "option '$name' needs a value" } }
+    i = i + 1
+    std.text.from_utf8_lossy(args[i - 1].view_of())
+}
+
+priv fn set_interval(mut o: Options, text: str) fails { Usage } {
+    let plain = !text.is_empty()
+    for c in text.chars() {
+        if c != '.' && (c < '0' || c > '9') { plain = false }
+    }
+    let seconds = if plain { std.num.parse_f64(text) ?? 0.0 } else { 0.0 }
+    if !(seconds >= 0.1 && seconds <= MAX_SECONDS) {
+        fail Usage { message: "invalid interval '$text': expected seconds, at least 0.1" }
+    }
+    o.interval = text.clone()
+    o.interval_ns = (seconds * 1000000000.0).to_u64()
+}
+
+priv fn count_of(text: str) -> u64 fails { Usage } {
+    let n = if text.starts_with("+") { 0 } else { std.num.parse_u64(text) ?? 0 }
+    if n == 0 { fail Usage { message: "invalid count '$text': expected a whole number, at least 1" } }
+    n
+}

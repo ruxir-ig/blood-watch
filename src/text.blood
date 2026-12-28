@@ -1,0 +1,103 @@
+namespace blood_watch
+
+@derive(Copy)
+pub struct Line { start: u64, end: u64 }
+
+@derive(Copy)
+enum Scan { Text, Escape, Csi, Payload }
+
+/// `line` without escape sequences and control characters, except tabs. Invalid UTF-8 becomes U+FFFD.
+pub fn printable(line: [u8]) -> str {
+    let out = ""
+    let state = Scan.Text
+    for c in std.text.from_utf8_lossy(line).chars() {
+        match state {
+            .Text => {
+                state = match c {
+                    0x1b => .Escape,
+                    0x9b => .Csi,
+                    0x90 | 0x98 | 0x9d | 0x9e | 0x9f => .Payload,
+                    _ => .Text,
+                }
+                if c == 9 || (c >= 0x20 && !(c >= 0x7f && c < 0xa0)) { out.push(std.text.from_scalar(c)) }
+            },
+            .Escape => {
+                state = match c {
+                    0x5b => .Csi,
+                    0x50 | 0x58 | 0x5d | 0x5e | 0x5f => .Payload,
+                    0x1b => .Escape,
+                    _ => if c >= 0x20 && c < 0x30 { Scan.Escape } else { Scan.Text },
+                }
+            },
+            .Csi => {
+                if c == 0x1b { state = .Escape } else if c >= 0x40 && c < 0x7f { state = .Text }
+            },
+            .Payload => {
+                if c == 0x1b { state = .Escape } else if c == 7 || c == 0x9c { state = .Text }
+            },
+        }
+    }
+    out
+}
+
+/// `text` as terminal cells, at most `cols`: one entry per column. A wide character is followed by
+/// an empty entry, and combining marks join the character before them.
+pub fn cells(text: str, cols: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in text.chars() {
+        if c == 9 {
+            let stop = std.num.min((out.len() / 8 + 1) * 8, cols)
+            while out.len() < stop { out.push(" ") }
+            if out.len() == cols { break }
+            continue
+        }
+        let ch = std.text.from_scalar(c)
+        let width = std.text.char_width(c)
+        if width == 0 {
+            let last = out.len()
+            while last > 0 && out[last - 1].is_empty() { last = last - 1 }
+            // The limit keeps a line of endless combining marks small.
+            if last > 0 && out[last - 1].len() < 32 { out[last - 1].push(ch) }
+            continue
+        }
+        if out.len() + width > cols { break }
+        out.push(move ch)
+        for _ in 1..width { out.push("") }
+    }
+    out
+}
+
+/// The terminal text for a row, with cells that differ from `before` in reverse video. It also
+/// erases the rest of a row that is shorter than `cols`.
+pub fn highlight(now: Vec<str>, before: Option<Vec<str>>, cols: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let width = now.len()
+    if before is .Some(old) { width = std.num.max(width, old.len()) }
+    let on = false
+    for i in 0..width {
+        let cell: view str = if i < now.len() { now[i] } else { " " }
+        if cell.is_empty() { continue }
+        let changed = if before is .Some(old) { i >= old.len() || old[i] != cell } else { false }
+        if changed != on {
+            out.push_str(if changed { "\x1b[7m" } else { "\x1b[27m" })
+            on = changed
+        }
+        out.push_str(cell)
+    }
+    if on { out.push_str("\x1b[27m") }
+    // Not after a full row: the cursor would still sit on its last character.
+    if width > 0 && width < cols { out.push_str("\x1b[K") }
+    out
+}
+
+/// Where the first `limit` lines of `output` are. A final newline does not start another line.
+pub fn lines(output: [u8], limit: u64) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let at: u64 = 0
+    while at < output.len() && out.len() < limit {
+        let end = std.bytes.find_byte(output, at, output.len(), 10)
+        out.push(Line { start: at, end })
+        at = end + 1
+    }
+    out
+}

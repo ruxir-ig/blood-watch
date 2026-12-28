@@ -1,0 +1,5 @@
+Package {
+    name: "blood-watch"
+    entry: "blood_watch.main"
+    ffi: Ffi { symbols: ["posix_spawnp"] }
+}

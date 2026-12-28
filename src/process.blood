@@ -1,0 +1,233 @@
+namespace blood_watch
+
+pub extern service Spawn {
+    /// `std.sys` only takes arguments as text, which would alter arguments that aren't UTF-8.
+    fn spawn(mut pid: std.sys.SpawnPid, path: std.ffi.CStr, actions: Option<std.sys.SpawnActions>, attrs: Option<std.sys.SpawnAttrs>, @ptr argv: [u64], @ptr envp: [u64]) -> i32 = "posix_spawnp";
+}
+
+/// Output kept from one run. The rest is read and dropped.
+pub const OUTPUT_LIMIT: u64 = 16_777_216
+const CHUNK: u64 = 65_536
+/// How long a command may take to clean up after SIGTERM before it gets SIGKILL.
+const GRACE_NS: u64 = 500_000_000
+const SIGKILL: i32 = 9
+const FD_NONE: i32 = -1
+
+/// Signals read through a `signalfd`, so one `poll` waits for them and for a descriptor.
+pub struct Signals {
+    priv fd: i32
+    /// The mask to give back to the commands.
+    priv inherited: std.sys.SigSet
+    /// The signal that asked us to end.
+    stop: Option<i32>
+    suspend: bool
+    resized: bool
+}
+
+@derive(Copy)
+pub struct CannotRun { code: i32 }
+
+pub struct Run { output: std.bytes.Bytes, truncated: bool, status: u8 }
+
+pub fn Signals.open() -> Signals needs { std.os.EpollSys, std.sys.ProcSys } fails { std.os.Errno } {
+    let _ = std.sys.ProcSys.signal(std.os.SIGPIPE, std.os.SIG_IGN)
+    // An inherited SIG_IGN would make the kernel reap children before we read their status.
+    let _ = std.sys.ProcSys.signal(std.os.SIGCHLD, std.os.SIG_DFL)
+    let set = std.sys.SigSet { words: [0; 16] }
+    for n in [std.os.SIGINT, std.os.SIGTERM, std.os.SIGHUP, std.os.SIGQUIT, std.os.SIGTSTP, std.os.SIGWINCH, std.os.SIGCHLD] {
+        if !is_ignored(n)? { set.words[0] = set.words[0] | signal_bit(n) }
+    }
+    let inherited = std.sys.SigSet { words: [0; 16] }
+    let _ = std.sys.ProcSys.sigmask(std.sys.SIG_BLOCK, mut set, mut inherited)
+    let fd = std.os.EpollSys.signalfd(FD_NONE, set, std.os.SFD_NONBLOCK_CLOEXEC)?
+    Signals { fd, inherited, stop: .None, suspend: false, resized: false }
+}
+
+priv fn signal_bit(n: i32) -> u64 { 1u64 << (n - 1).to_u64() }
+
+/// `nohup` and shells without job control start programs with some signals ignored. They stay so.
+priv fn is_ignored(n: i32) -> bool needs { std.sys.ProcSys } fails { std.os.Errno } {
+    let now = std.os.LinuxSigaction { handler: 0, mask: [0; 16], flags: 0, pad: 0, restorer: 0 }
+    let _ = std.sys.ProcSys.linux_sigaction(n, .None, mut now)?
+    now.handler == std.os.SIG_IGN
+}
+
+/// Waits for a signal, for `events` on `fd`, or for the timeout (`-1` for none). Returns whether
+/// `fd` is ready.
+pub fn Signals.wait(mut s: Signals, fd: i32, events: i16, timeout_ms: i32) -> bool needs { std.os.Libc, std.os.EpollSys } fails { std.os.Errno } {
+    let fds = std.os.poll_batch(s.fd, std.os.POLLIN)
+    fds.items[1] = std.os.PollFd { fd, events, revents: 0 }
+    try {
+        let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(2), timeout_ms)?
+    } catch {
+        std.os.Errno { code } if code == std.os.EINTR => return false,
+        e => fail e,
+    }
+    if fds.items[0].revents != 0 { s.receive() }
+    fds.items[1].revents != 0
+}
+
+priv fn Signals.receive(mut s: Signals) needs { std.os.EpollSys } {
+    let info = std.os.SignalfdSiginfo { words: [0; 32] }
+    while (std.os.EpollSys.signalfd_read(s.fd, mut info, 128) ?? 0) == 128 {
+        let n = info.words[0].to_i32()
+        if n == std.os.SIGWINCH {
+            s.resized = true
+        } else if n == std.os.SIGTSTP {
+            s.suspend = true
+        } else if n != std.os.SIGCHLD && s.stop.is_none() {
+            s.stop = .Some(n)
+        }
+    }
+}
+
+/// Writes to standard output. A signal to end interrupts it, even when nobody is reading.
+pub fn Signals.write_out(mut s: Signals, bytes: [u8]) needs { std.os.Libc, std.os.EpollSys } fails { std.os.Errno } {
+    let at: u64 = 0
+    while at < bytes.len() && s.stop.is_none() {
+        if !s.wait(1, std.os.POLLOUT, -1)? { continue }
+        // A pipe that is ready for writing takes at least this much without blocking.
+        let end = std.num.min(at + 4096, bytes.len())
+        try {
+            at = at + std.os.Libc.write(1, bytes[at..end])?.to_u64()
+        } catch {
+            std.os.Errno { code } if code == std.os.EINTR || code == std.os.EAGAIN => (),
+            e => fail e,
+        }
+    }
+}
+
+/// Runs `command` in a session of its own and collects its output until it exits. Whatever it
+/// leaves in its process group is killed. Returns `.None` when a signal asked us to end.
+/// `on_wake` runs after each signal, to redraw the screen.
+pub fn run(command: Vec<std.bytes.Bytes>, mut s: Signals, mut screen: Screen) -> Option<Run> needs { std.os.Libc, std.os.EpollSys, std.sys.ProcSys, std.sys.Process, std.sys.Env, Spawn } fails { std.os.Errno, std.sys.IoError, CannotRun } {
+    let ends = std.sys.PipePair { read: 0, write: 0 }
+    let _ = std.sys.ProcSys.pipe2(mut ends, std.os.O_CLOEXEC)?
+    defer close_raw(ends.read)
+    let pid = {
+        defer close_raw(ends.write)
+        spawn(command, ends.write, s.inherited)?
+    }
+    // Only our end: the command shares the flags of the other one.
+    std.os.fcntl_nonblocking(ends.read, true)?
+    let chunk: Vec<u8> = Vec.filled(CHUNK, 0u8)
+    let out = Run { output: std.bytes.Bytes.new(), truncated: false, status: 0 }
+    let fd = ends.read
+    while true {
+        screen.refresh(mut s)?
+        if s.stop.is_some() {
+            end_group(pid, mut s)?
+            return .None
+        }
+        // The exited command stays a zombie until `reap`, so its group id can't be reused here.
+        if std.sys.peek_child_exit(pid)? is .Some(exit) {
+            let _ = std.sys.ProcSys.kill(-pid, SIGKILL)
+            reap(pid)?
+            // A daemon that left the group may hold the pipe open, so stop when it is empty. The
+            // bound covers the largest pipe, in case that daemon keeps writing.
+            for _ in 0..16 {
+                if fd == FD_NONE || !read_some(fd, mut chunk, mut out)? { break }
+            }
+            out.status = match exit {
+                .Code { code } => code,
+                .Signal { number } => 128 + number,
+                .Unknown => 1,
+            }
+            return .Some(out)
+        }
+        if s.wait(fd, std.os.POLLIN, -1)? && !read_some(fd, mut chunk, mut out)? { fd = FD_NONE }
+    }
+    .None
+}
+
+/// Reads once. Returns `false` at the end of the output or when there is none to read.
+priv fn read_some(fd: i32, mut chunk: Vec<u8>, mut out: Run) -> bool needs { std.os.Libc } fails { std.os.Errno } {
+    let n = try {
+        std.os.Libc.read(fd, mut chunk)?.to_u64()
+    } catch {
+        std.os.Errno { code } if code == std.os.EINTR || code == std.os.EAGAIN => 0,
+        e => fail e,
+    }
+    let keep = std.num.min(n, OUTPUT_LIMIT - out.output.len())
+    out.output.push_bytes(chunk[0..keep])
+    if keep < n { out.truncated = true }
+    n > 0
+}
+
+/// Asks the group to end, then kills it.
+priv fn end_group(pid: i32, mut s: Signals) needs { std.os.Libc, std.os.EpollSys, std.sys.ProcSys } fails { std.os.Errno, std.sys.IoError } {
+    let _ = std.sys.ProcSys.kill(-pid, std.os.SIGTERM)
+    let deadline = std.perf.now_ns() + GRACE_NS
+    while std.sys.peek_child_exit(pid)?.is_none() {
+        let left = millis_until(deadline)
+        if left == 0 { break }
+        let _ = s.wait(FD_NONE, 0, left)?
+    }
+    let _ = std.sys.ProcSys.kill(-pid, SIGKILL)
+    reap(pid)?
+}
+
+priv fn reap(pid: i32) needs { std.sys.ProcSys } fails { std.os.Errno } {
+    let status = std.sys.SpawnStatus { value: 0 }
+    while true {
+        try {
+            let _ = std.sys.ProcSys.wait(pid, mut status, 0)?
+            return
+        } catch {
+            std.os.Errno { code } if code == std.os.EINTR => (),
+            e => fail e,
+        }
+    }
+}
+
+/// Milliseconds until `deadline`, rounded up, and capped so that it fits `poll`.
+pub fn millis_until(deadline: u64) -> i32 {
+    let now = std.perf.now_ns()
+    if now >= deadline { return 0 }
+    std.num.min((deadline - now + 999_999) / 1_000_000, 86_400_000).to_i32()
+}
+
+priv fn close_raw(fd: i32) needs { std.os.Libc } { std.os.close_quiet(std.os.from_raw(fd)) }
+
+priv fn spawn(command: Vec<std.bytes.Bytes>, out: i32, mask: std.sys.SigSet) -> i32 needs { std.sys.ProcSys, std.sys.Env, Spawn } fails { CannotRun } {
+    let actions = std.sys.SpawnActions { words: [0; 12] }
+    let attrs = std.sys.SpawnAttrs { words: [0; 48] }
+    check(std.sys.ProcSys.actions_init(mut actions))?
+    defer std.sys.ProcSys.actions_destroy(mut actions)
+    check(std.sys.ProcSys.attrs_init(mut attrs))?
+    defer std.sys.ProcSys.attrs_destroy(mut attrs)
+    check(std.sys.ProcSys.actions_open(mut actions, 0, "/dev/null", std.os.O_RDONLY, 0))?
+    check(std.sys.ProcSys.actions_dup(mut actions, out, 1))?
+    check(std.sys.ProcSys.actions_dup(mut actions, out, 2))?
+    let defaults = std.sys.SigSet { words: [0; 16] }
+    defaults.words[0] = signal_bit(std.os.SIGPIPE)
+    let inherited = mask
+    check(std.sys.ProcSys.attrs_sigdefault(mut attrs, mut defaults))?
+    check(std.sys.ProcSys.attrs_sigmask(mut attrs, mut inherited))?
+    check(std.sys.ProcSys.attrs_flags(mut attrs, std.sys.SPAWN_SETSID | std.sys.SPAWN_SETSIGMASK | std.sys.SPAWN_SETSIGDEF))?
+    let pid = std.sys.SpawnPid { value: 0 }
+    provide { std.mem.Arena } {
+        try {
+            let argv = pointers(command)?
+            let envp = pointers(std.os.environ_bytes())?
+            let path = std.ffi.CStr.from_bytes(command[0].view_of())?
+            check(Spawn.spawn(mut pid, path, .Some(actions), .Some(attrs), argv, envp))?
+        } catch {
+            std.Malformed { .. } => fail CannotRun { code: std.os.EINVAL },
+            CannotRun { code } => fail CannotRun { code },
+        }
+    }
+    pid.value
+}
+
+priv fn check(code: i32) fails { CannotRun } {
+    if code != 0 { fail CannotRun { code } }
+}
+
+/// A NULL-terminated C array of strings, alive as long as the arena.
+priv fn pointers(words: Vec<std.bytes.Bytes>) -> Vec<u64> needs { std.mem.Arena } fails { std.Malformed } {
+    let out: Vec<u64> = []
+    for word in words { out.push(std.ffi.CStr.from_bytes(word.view_of())?.as_ptr()) }
+    out.push(0)
+    out
+}

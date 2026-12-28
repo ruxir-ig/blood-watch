@@ -1,0 +1,147 @@
+namespace blood_watch
+
+const HELP: str = r#"Usage: blood-watch [options] [--] command [args...]
+
+Run a command again and again, and show its latest output.
+
+  -n, --interval SECONDS  pause between runs (default 2, at least 0.1)
+  -d, --differences       highlight what changed since the previous run
+  -g, --chgexit           exit when the output changes
+  -e, --errexit           exit when the command fails, with its status
+  -t, --no-title          hide the header
+      --count N           stop after N runs
+  -h, --help              show this help
+
+Options go before the command. The command gets its arguments as they are, with
+no shell in between. For pipes and globs, start one:
+  blood-watch sh -c 'ls | wc -l'
+
+The pause starts when the command exits, so a slow command never overlaps itself.
+When standard output is not a terminal, each run's output is written unchanged.
+
+Exit status: that of the last run with --count or -e, 0 when -g saw a change,
+124 when --count ran out first, 126 or 127 when the command can't be run, 128+N
+after signal N, and 2 for wrong usage.
+"#
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.EpollSys, std.sys.ProcSys, Spawn } {
+        let request = try {
+            parse(std.os.args_bytes())?
+        } catch {
+            Usage { message } => {
+                std.sys.Stdio.eprintln("blood-watch: $message\nTry 'blood-watch --help'.")
+                return 2
+            },
+        }
+        match request {
+            .Help => {
+                try { std.sys.Stdio.write_out(HELP)?; 0 } catch { std.sys.IoError { .. } => 1 }
+            },
+            .Watch { options } => start(options),
+        }
+    }
+}
+
+priv fn start(o: Options) -> u8 needs { std.os.Libc, std.os.EpollSys, std.sys.ProcSys, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, Spawn } {
+    let screen = Screen.new(o, std.sys.Stdio.is_tty(1))
+    let problem = ""
+    let status: u8 = try {
+        let signals = Signals.open()?
+        screen.enter()?
+        let status = watch(o, mut signals, mut screen)?
+        screen.leave()
+        if signals.stop is .Some(n) {
+            128 + n.to_u8()
+        } else {
+            if screen.active { replay(screen.output, mut signals)? }
+            status
+        }
+    } catch {
+        CannotRun { code } => {
+            let name = printable(o.command[0].view_of())
+            problem = match code {
+                2 => "$name: command not found",
+                13 => "$name: permission denied",
+                _ => "$name: can't run: ${std.os.Errno { code }.message()}",
+            }
+            if code == std.os.ENOENT { 127 } else { 126 }
+        },
+        // The reader is gone, as in `blood-watch date | head -3`.
+        std.os.Errno { code } if code == std.os.EPIPE => 141,
+        std.os.Errno { code } => {
+            problem = std.os.Errno { code }.message()
+            1
+        },
+        std.sys.IoError { path, .. } => {
+            problem = "$path failed"
+            1
+        },
+    }
+    screen.leave()
+    if !problem.is_empty() { std.sys.Stdio.eprintln("blood-watch: $problem") }
+    status
+}
+
+/// Runs the command until an option or a signal ends it. Returns the exit status, unless
+/// `signals.stop` is set.
+priv fn watch(o: Options, mut signals: Signals, mut screen: Screen) -> u8 needs { std.os.Libc, std.os.EpollSys, std.sys.ProcSys, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, Spawn } fails { std.os.Errno, std.sys.IoError, CannotRun } {
+    let runs: u64 = 0
+    let warned = false
+    screen.paint(mut signals)?
+    while true {
+        let .Some(result) = run(o.command, mut signals, mut screen)? else { return 0 }
+        runs = runs + 1
+        let status = result.status
+        if result.truncated && !warned && !screen.active {
+            std.sys.Stdio.eprintln("blood-watch: only the first 16 MiB of each run are kept")
+            warned = true
+        }
+        let changed = screen.update(move result.output, note(status))
+        if screen.active {
+            screen.paint(mut signals)?
+        } else {
+            signals.write_out(screen.output.view_of())?
+            if !screen.output.is_empty() && screen.output.view_of()[screen.output.len() - 1] != 10 {
+                signals.write_out(std.bytes.of_str("\n"))?
+            }
+        }
+        if signals.stop.is_some() { return 0 }
+        if o.until_error && status != 0 { return status }
+        if o.until_change && changed { return 0 }
+        if o.count is .Some(n) {
+            if runs >= n { return if o.until_change { 124 } else { status } }
+        }
+        let deadline = std.perf.now_ns() + o.interval_ns
+        while true {
+            screen.refresh(mut signals)?
+            if signals.stop.is_some() { return 0 }
+            let left = millis_until(deadline)
+            if left == 0 { break }
+            let _ = signals.wait(-1, 0, left)?
+        }
+    }
+    0
+}
+
+priv fn note(status: u8) -> str needs { std.sys.Clock } {
+    let time = try {
+        let t = std.time.local(std.sys.Clock.wall())?.time
+        "${two(t.hour)}:${two(t.minute)}:${two(t.second)}"
+    } catch {
+        std.sys.IoError { .. } => "",
+    }
+    if status == 0 { time } else { "exit $status  $time" }
+}
+
+priv fn two(n: u8) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Leaves the last output on the normal screen, as printable text.
+priv fn replay(output: std.bytes.Bytes, mut signals: Signals) needs { std.os.Libc, std.os.EpollSys } fails { std.os.Errno } {
+    let text = std.bytes.Bytes.new()
+    for line in lines(output.view_of(), std.u64.MAX) {
+        text.push_str(printable(output.view_of()[line.start..line.end]))
+        text.push_str("\n")
+    }
+    signals.write_out(text.view_of())?
+}

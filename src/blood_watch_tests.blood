@@ -1,0 +1,95 @@
+namespace blood_watch
+
+priv fn words(line: str) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    for w in line.split(" ") { out.push(std.bytes.Bytes.from_vec(std.bytes.of_str(w))) }
+    out
+}
+
+priv fn options(line: str) -> Options fails { Usage } {
+    match parse(words(line))? {
+        .Watch { options } => options,
+        .Help => fail Usage { message: "help" },
+    }
+}
+
+priv fn complaint(line: str) -> str {
+    try { let _ = parse(words(line))?; "" } catch { Usage { message } => message }
+}
+
+priv fn row(now: str, before: str, cols: u64) -> str {
+    highlight(cells(now, cols), .Some(cells(before, cols)), cols).to_str() ?? "?"
+}
+
+test "options end where the command starts" {
+    let o = options("-dgn0.5 --count=3 ls -l --count 9")?
+    assert o.differences && o.until_change && !o.until_error && o.title
+    assert o.interval == "0.5"
+    assert o.interval_ns == 500_000_000
+    assert o.count == .Some(3)
+    assert o.command.len() == 4
+    assert options("-t -- -n")?.command.len() == 1
+    assert options("--interval 10 true")?.interval_ns == 10_000_000_000
+}
+
+test "bad options are refused" {
+    assert complaint("-x true") == "unknown option '-x'"
+    assert complaint("-dé true") == "unknown option '-é'"
+    assert complaint("--count") == "option '--count' needs a value"
+    assert complaint("--help=1 true") == "option '--help' takes no value"
+    assert complaint("-d") == "no command given"
+    for bad in ["0.05", "1e3", "inf", ".", "1.2.3", "-1", "99999999999"] {
+        assert complaint("-n $bad true").starts_with("invalid interval")
+    }
+    for bad in ["0", "+1", "1.5", "99999999999999999999"] {
+        assert complaint("--count $bad true").starts_with("invalid count")
+    }
+}
+
+test "escape sequences and control characters are dropped" {
+    let clean = [
+        ("\x1b[1;31mred\x1b[0m", "red"),
+        ("\x1b]0;title\x07a\x1b]8;;http://x\x1b\\b", "ab"),
+        ("\x1b(Bx\x1b7y", "xy"),
+        ("a\tb\r\x08", "a\tb"),
+        ("cut \x1b[3", "cut "),
+        ("\u{9b}31mc1", "c1"),
+    ]
+    for (raw, want) in clean { assert printable(std.bytes.of_str(raw)) == want }
+    assert printable([0x61, 0xff, 0x62]) == "a\u{fffd}b"
+}
+
+test "cells follow terminal columns" {
+    assert cells("a\tb", 20).len() == 9
+    assert cells("a\tb", 5).len() == 5
+    assert cells("界x", 3).len() == 3
+    // A wide character that would cross the edge is left out.
+    assert cells("a界", 2).len() == 1
+    assert cells("e\u{301}x", 9).len() == 2
+}
+
+test "changed cells are highlighted" {
+    assert row("abc", "abc", 9) == "abc\x1b[K"
+    assert row("aXc", "abc", 9) == "a\x1b[7mX\x1b[27mc\x1b[K"
+    assert row("99", "100", 3) == "\x1b[7m99 \x1b[27m"
+    assert row("", "", 9) == ""
+}
+
+test "the screen shows the header and the lines that fit" {
+    let screen = Screen.new(options("echo hi")?, true)
+    let _ = screen.update(std.bytes.Bytes.from_vec(std.bytes.of_str("1\n2\n3\n")), "exit 1")
+    let rows = screen.rows(4, 40)
+    assert rows.len() == 4
+    assert rows[0].to_str()? == "Every 2s: echo hi                 exit 1"
+    assert rows[1].is_empty()
+    assert rows[3].to_str()? == "2\x1b[K"
+    assert screen.rows(1, 40).len() == 1
+    assert screen.rows(4, 9)[0].to_str()? == "Every 2s:"
+}
+
+test "a run is compared with the one before" {
+    let screen = Screen.new(options("-t true")?, false)
+    assert !screen.update(std.bytes.Bytes.from_vec([49]), "")
+    assert !screen.update(std.bytes.Bytes.from_vec([49]), "")
+    assert screen.update(std.bytes.Bytes.from_vec([50]), "")
+}
