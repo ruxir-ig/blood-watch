@@ -18,7 +18,7 @@ priv fn complaint(line: str) -> str {
 }
 
 priv fn row(now: str, before: str, cols: u64) -> str {
-    highlight(cells(now, cols), .Some(cells(before, cols)), cols).to_str() ?? "?"
+    highlight(cells(now, cols), .Some(cells(before, cols))).to_str() ?? "?"
 }
 
 test "options end where the command starts" {
@@ -69,8 +69,8 @@ test "cells follow terminal columns" {
 }
 
 test "changed cells are highlighted" {
-    assert row("abc", "abc", 9) == "abc\x1b[K"
-    assert row("aXc", "abc", 9) == "a\x1b[7mX\x1b[27mc\x1b[K"
+    assert row("abc", "abc", 9) == "abc"
+    assert row("aXc", "abc", 9) == "a\x1b[7mX\x1b[27mc"
     assert row("99", "100", 3) == "\x1b[7m99 \x1b[27m"
     assert row("", "", 9) == ""
 }
@@ -82,7 +82,7 @@ test "the screen shows the header and the lines that fit" {
     assert rows.len() == 4
     assert rows[0].to_str()? == "Every 2s: echo hi                 exit 1"
     assert rows[1].is_empty()
-    assert rows[3].to_str()? == "2\x1b[K"
+    assert rows[3].to_str()? == "2"
     assert screen.rows(1, 40).len() == 1
     assert screen.rows(4, 9)[0].to_str()? == "Every 2s:"
 }
@@ -92,4 +92,47 @@ test "a run is compared with the one before" {
     assert !screen.update(std.bytes.Bytes.from_vec([49]), "")
     assert !screen.update(std.bytes.Bytes.from_vec([49]), "")
     assert screen.update(std.bytes.Bytes.from_vec([50]), "")
+}
+
+/// What `redraw` sends to turn one row into another.
+priv fn change(before: str, now: str, cols: u64) -> str {
+    redraw([std.bytes.Bytes.from_vec(std.bytes.of_str(before))], [std.bytes.Bytes.from_vec(std.bytes.of_str(now))], cols).to_str() ?? "?"
+}
+
+test "only changed cells are sent" {
+    assert change("job 09 ok", "job 10 ok", 20) == "\x1b[1;5H10"
+    assert change("same", "same", 20) == ""
+    // A short gap is repeated and a long one is skipped.
+    assert change("1 out of 3", "2 out of 4", 20) == "\x1b[1H2\x1b[8C4"
+    assert change("1 / 3", "2 / 4", 20) == "\x1b[1H2 / 4"
+    // Only the end changes.
+    assert change("older", "old", 20) == "\x1b[1;4H\x1b[K"
+    assert change("9", "", 20) == "\x1b[1H\x1b[K"
+    assert change("", "new", 20) == "\x1b[1Hnew"
+    // A highlight that goes away is a change too.
+    assert change("a\x1b[7mb\x1b[27mc", "abc", 20) == "\x1b[1;2Hb"
+    assert change("abc", "a\x1b[7mX\x1b[27mc", 20) == "\x1b[1;2H\x1b[7mX\x1b[27m"
+}
+
+test "characters of uncertain width are redrawn to the end of the row" {
+    assert change("é界 1", "é界 2", 20) == "\x1b[1;5H2"
+    assert change("世x", "界x", 20) == "\x1b[1H界"
+    assert change("界", "ab", 20) == "\x1b[1Hab"
+    assert change("a🚀 1 ok", "a🚀 2 ok", 20) == "\x1b[1;2H🚀 2 ok\x1b[K"
+    assert change("ae\u{301}", "be\u{301}", 20) == "\x1b[1Hbe\u{301}\x1b[K"
+    // Nothing that comes before them needs it.
+    assert change("1 ok 🚀", "2 ok 🚀", 20) == "\x1b[1H2"
+}
+
+test "rows are reached without relying on the last column" {
+    let old = rows_of(["a1", "b1", "c1"])
+    assert redraw(old, rows_of(["a2", "b2", "c2"]), 9).to_str()? == "\x1b[1;2H2\x1b[B\x082\x1b[B\x082"
+    assert redraw(old, rows_of(["a2", "b2", "c2"]), 2).to_str()? == "\x1b[1;2H2\x1b[2;2H2\x1b[3;2H2"
+    assert redraw([], rows_of(["ab", "cd"]), 2).to_str()? == "\x1b[1Hab\r\ncd"
+}
+
+priv fn rows_of(rows: Vec<str>) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    for r in rows { out.push(std.bytes.Bytes.from_vec(std.bytes.of_str(r))) }
+    out
 }

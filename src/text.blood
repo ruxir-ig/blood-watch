@@ -67,9 +67,8 @@ pub fn cells(text: str, cols: u64) -> Vec<str> {
     out
 }
 
-/// The terminal text for a row, with cells that differ from `before` in reverse video. It also
-/// erases the rest of a row that is shorter than `cols`.
-pub fn highlight(now: Vec<str>, before: Option<Vec<str>>, cols: u64) -> std.bytes.Bytes {
+/// The terminal text for a row, with cells that differ from `before` in reverse video.
+pub fn highlight(now: Vec<str>, before: Option<Vec<str>>) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     let width = now.len()
     if before is .Some(old) { width = std.num.max(width, old.len()) }
@@ -85,8 +84,6 @@ pub fn highlight(now: Vec<str>, before: Option<Vec<str>>, cols: u64) -> std.byte
         out.push_str(cell)
     }
     if on { out.push_str("\x1b[27m") }
-    // Not after a full row: the cursor would still sit on its last character.
-    if width > 0 && width < cols { out.push_str("\x1b[K") }
     out
 }
 

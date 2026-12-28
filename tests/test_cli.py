@@ -11,6 +11,7 @@ import sys
 import tempfile
 import termios
 import time
+import unicodedata
 import unittest
 import uuid
 
@@ -34,7 +35,7 @@ def controlling_terminal():
     fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
 
-def screen(data):
+def screen(data, cols=80):
     """Replay cursor positioning, line erasure and SGR in the alternate screen."""
     rows = {}
     row = col = 1
@@ -47,6 +48,12 @@ def screen(data):
             op = part[-1]
             if op in 'Hf':
                 row, col = args[0] or 1, (args + [1])[1] or 1
+            elif op == 'B':
+                row += args[0] or 1
+            elif op == 'C':
+                col = min(cols, col + (args[0] or 1))
+            elif op == 'D':
+                col = max(1, col - (args[0] or 1))
             elif op == 'J' and args[0] == 2:
                 rows.clear()
             elif op == 'K':
@@ -59,14 +66,22 @@ def screen(data):
         for ch in part:
             if ch == '\r':
                 col = 1
+            elif ch == '\b':
+                col = max(1, col - 1)
             elif ch == '\n':
                 row += 1
+            elif unicodedata.combining(ch):
+                line = rows[row]
+                last = max(i for i in range(min(col, len(line))) if line[i][0])
+                line[last] = (line[last][0] + ch, line[last][1])
             elif ch.isprintable():
+                width = 2 if unicodedata.east_asian_width(ch) in 'WF' else 1
                 line = rows.setdefault(row, [])
-                while len(line) < col:
+                while len(line) < col - 1 + width:
                     line.append((' ', False))
-                line[col - 1] = (ch, reverse)
-                col += 1
+                # The second column of a wide character is empty.
+                line[col - 1:col - 1 + width] = [(ch, reverse)] + [('', reverse)] * (width - 1)
+                col = min(cols, col + width)
     return {r: (''.join(c for c, _ in line).rstrip(), [v for _, v in line])
             for r, line in rows.items()}
 
@@ -149,7 +164,7 @@ class CLI(unittest.TestCase):
         self.assertNotIn(ENTER, after)
         if replay:
             self.assertIn(replay, after)
-        return screen(before), before, after
+        return screen(before, termios.tcgetwinsize(self.slave)[1]), before, after
 
     def lines(self):
         return self.log.read_text().splitlines() if self.log.exists() else []
@@ -245,7 +260,6 @@ with open(os.environ['RUN_LOG'],'a',buffering=1) as f:
         self.assertRegex(rows[1][0], r'Every 2(?:\.0+)?s: sh -c .*visible')
         self.assertIn('exit 8', rows[1][0])
         self.assertFalse(rows.get(2, ('',))[0])
-        self.assertIn(b'\033[3;1H', raw)
         self.assertEqual(rows[3][0], 'visible')
 
     def test_clipping_tabs_and_controls(self):
@@ -262,6 +276,87 @@ with open(os.environ['RUN_LOG'],'a',buffering=1) as f:
         _, raw, _ = self.finish(replay=b'unchanged')
         self.assertEqual(len(self.lines()), 3)
         self.assertEqual(raw.count(b'unchanged'), 1)
+
+    def test_partial_row_updates(self):
+        code = """if test -e "$RUN_LOG"; then n=10; else touch "$RUN_LOG"; n=09; fi
+for tag in build queue tests; do echo "$tag $n passed"; done"""
+        self.start('-t', '-n0.1', '--count=2', 'sh', '-c', code, tty=True)
+        rows, raw, _ = self.finish()
+        self.assertEqual([rows[i][0] for i in range(1, 4)],
+                         ['build 10 passed', 'queue 10 passed', 'tests 10 passed'])
+        self.assertEqual(raw.count(b'passed'), 3)
+        update = raw.rsplit(b'passed', 1)[1].split(b'\033[?7h', 1)[0]
+        self.assertEqual(update.count(b'10'), 3)
+        self.assertLess(len(update), 24)
+
+    def play(self, frames, *args, size=(8, 30)):
+        """Shows each frame once and returns the final screen and the bytes that led to it."""
+        self.log.with_name('frames').mkdir()
+        for i, frame in enumerate(frames, 1):
+            (self.log.with_name('frames') / str(i)).write_text(frame)
+        code = 'echo x >> "$RUN_LOG"; cat "$(dirname "$RUN_LOG")/frames/$(wc -l < "$RUN_LOG")"'
+        self.start('-t', '-n0.1', f'--count={len(frames)}', *args, 'sh', '-c', code, tty=True, size=size)
+        rows, raw, _ = self.finish()
+        return rows, raw
+
+    # Counters, a longer and a shorter row, wide, joined and uncertain characters, and moved rows.
+    FRAMES = [
+        'a 08 of 20\nb 08\n界 1 x\né 1\n🚀 1 up\ne\u0301 1\ntail\n',
+        'a 09 of 21\nb 09\n界 2 x\né 2\n🚀 2 up\ne\u0301 2\ntail\n',
+        'a 10 of 21\nb 10 longer\nab 2 x\né 10\n🚀 3\ne 3\n\n',
+        'a 10\nb 11\n世 3 y\nb\n🚀🚀 3\ne\u0301\ntail\nlast\n',
+        'new\na 10\nb 12\n世界 3\n\nb 🚀 3\n1234567890123456789012345678901\nlast\n',
+        'new\na 11\nb 12\n界世 3\n\nc 🚀 3\n1234567890123456789012345678921\nlost\n',
+    ]
+
+    def test_updates_end_like_a_fresh_screen(self):
+        rows, _ = self.play(self.FRAMES)
+        want = [line[:30] for line in self.FRAMES[-1].splitlines()]
+        self.assertEqual([rows.get(i, ('',))[0] for i in range(1, 9)], want)
+        self.assertFalse(any(any(marks) for _, marks in rows.values()))
+
+    def test_highlights_follow_updates(self):
+        rows, _ = self.play(self.FRAMES, '-d')
+        want = [line[:30] for line in self.FRAMES[-1].splitlines()]
+        self.assertEqual([rows.get(i, ('',))[0] for i in range(1, 9)], want)
+        marked = {row: [i for i, on in enumerate(marks) if on] for row, (_, marks) in rows.items()}
+        self.assertEqual({row: at for row, at in marked.items() if at},
+                         {2: [3], 4: [0, 1, 2, 3], 6: [0], 7: [29], 8: [1]})
+
+    def test_highlighted_update_is_short(self):
+        rows, raw = self.play([f'worker {n} is running\n' * 4 for n in (1, 2, 3)], '-d')
+        self.assertEqual([rows[i][0] for i in range(1, 5)], ['worker 3 is running'] * 4)
+        self.assertEqual([i for i, on in enumerate(rows[4][1]) if on], [7])
+        self.assertEqual(raw.count(b'running'), 4)
+
+    def test_update_after_resize(self):
+        code = 'echo x >> "$RUN_LOG"; printf "abcdefgh %03d tail\\n" $(wc -l < "$RUN_LOG")'
+        self.start('-t', '-n0.1', '--count=9', 'sh', '-c', code, tty=True, size=(3, 40))
+        self.until(lambda: len(self.lines()) >= 3)
+        termios.tcsetwinsize(self.slave, (3, 12))
+        self.p.send_signal(signal.SIGWINCH)
+        rows, _, _ = self.finish()
+        self.assertEqual(rows[1][0], 'abcdefgh 009')
+
+    def test_mixed_row_updates(self):
+        # A clipped row, two different positions, a shortened line and a blank.
+        code = r"""if test -e "$RUN_LOG"; then
+  printf 'abcde9\nabcde9\nXbcYe6\nold\n\nlast\n'
+else
+  touch "$RUN_LOG"
+  printf 'abcde8\nabcde8\nabcde6\nolder\nclear\nlast\n'
+fi"""
+        self.start('-t', '-n0.1', '--count=2', 'sh', '-c', code, tty=True, size=(6, 6))
+        rows, raw, _ = self.finish()
+        self.assertEqual([rows[i][0] for i in range(1, 7)],
+                         ['abcde9', 'abcde9', 'XbcYe6', 'old', '', 'last'])
+        self.assertEqual(raw.count(b'last'), 1)
+
+    def test_combining_character_at_edge(self):
+        self.start('-t', '--count=1', 'printf', '%s', 'abcde\u0301tail', tty=True, size=(2, 5))
+        _, raw, _ = self.finish()
+        self.assertIn('abcde\u0301'.encode(), raw)
+        self.assertNotIn(b'tail', raw)
 
     def test_wide_character_fits(self):
         self.start('-t', '--count=1', 'echo', '12345678界X', tty=True, size=(3, 10))

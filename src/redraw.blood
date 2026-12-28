@@ -1,0 +1,178 @@
+namespace blood_watch
+
+/// One terminal column of a row: where its text is, and whether it is in reverse video. The second
+/// column of a wide character has no text.
+@derive(Copy)
+struct Cell { start: u64, end: u64, reverse: bool }
+
+/// Where the cursor is. `col` is `.None` when terminals may disagree about it: after a character in
+/// the last column, and after text of uncertain width.
+@derive(Copy)
+struct Cursor { row: u64, col: Option<u64> }
+
+/// The terminal input that turns the `painted` rows into `frame`, on a screen `cols` wide.
+pub fn redraw(painted: Vec<std.bytes.Bytes>, frame: Vec<std.bytes.Bytes>, cols: u64) -> std.bytes.Bytes {
+    let pen = Pen { cols }
+    for i in 0..std.num.max(frame.len(), painted.len()) {
+        let row: [u8] = if i < frame.len() { frame[i].view_of() } else { [] }
+        let shown: [u8] = if i < painted.len() { painted[i].view_of() } else { [] }
+        if row != shown { pen.row(i, row, shown) }
+    }
+    pen.reverse(false)
+    pen.out
+}
+
+struct Pen {
+    cols: u64
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    at: Option<Cursor> = .None
+    on: bool = false
+}
+
+/// Draws the cells of row `i` that changed.
+priv fn Pen.row(mut p: Pen, i: u64, row: [u8], shown: [u8]) {
+    let new = row_cells(row)
+    let old = row_cells(shown)
+    let first: u64 = 0
+    while first < new.len() && same(row, new, shown, old, first) { first += 1 }
+    let end = new.len()
+    if new.len() >= old.len() {
+        while end > first && same(row, new, shown, old, end - 1) { end -= 1 }
+    }
+    // Look one cell past the change, because a terminal can join a character to the one before it.
+    let odd: u64 = 0
+    while odd <= end && is_sure(row, new, odd) && is_sure(shown, old, odd) { odd += 1 }
+    if odd <= end {
+        // Start where the column is still certain, and draw everything after it.
+        let start = std.num.min(first, odd)
+        p.go(i, start)
+        for c in start..new.len() { p.draw(row, new[c]) }
+        p.at = .Some(Cursor { row: i, col: .None })
+        if new.len() < p.cols && !old.is_empty() { p.erase() }
+        return
+    }
+    let c = first
+    while c < end {
+        if same(row, new, shown, old, c) {
+            c += 1
+            continue
+        }
+        p.go_over(i, c, row, new)
+        p.draw(row, new[c])
+        c += 1
+        while c < new.len() && new[c].start == new[c].end { c += 1 }
+        p.at = .Some(Cursor { row: i, col: if c < p.cols { .Some(c) } else { .None } })
+    }
+    if new.len() < old.len() {
+        p.go(i, new.len())
+        p.erase()
+    }
+}
+
+priv fn Pen.reverse(mut p: Pen, on: bool) {
+    if p.on != on { p.out.push_str(if on { "\x1b[7m" } else { "\x1b[27m" }) }
+    p.on = on
+}
+
+priv fn Pen.draw(mut p: Pen, row: [u8], cell: Cell) {
+    if cell.start == cell.end { return }
+    p.reverse(cell.reverse)
+    p.out.push_bytes(row[cell.start..cell.end])
+}
+
+priv fn Pen.erase(mut p: Pen) {
+    p.reverse(false)
+    p.out.push_str("\x1b[K")
+}
+
+/// Moves to a column of `row`. Repeats a few unchanged cells when that is no longer than a move.
+priv fn Pen.go_over(mut p: Pen, i: u64, col: u64, row: [u8], cells: Vec<Cell>) {
+    if p.at is .Some(at) && at.row == i && at.col is .Some(from) && from <= col && col - from <= 4 {
+        let same = true
+        for c in from..col { same = same && cells[c].reverse == p.on }
+        if same {
+            for c in from..col { p.draw(row, cells[c]) }
+            return
+        }
+    }
+    p.go(i, col)
+}
+
+/// Moves the cursor with the shortest sequence that does not depend on an uncertain column.
+priv fn Pen.go(mut p: Pen, row: u64, col: u64) {
+    let best = if col == 0 { "\x1b[${row + 1}H" } else { "\x1b[${row + 1};${col + 1}H" }
+    if p.at is .Some(at) && row >= at.row {
+        let down = row - at.row
+        if col == 0 && down < 2 {
+            best = if down == 0 { "\r" } else { "\r\n" }
+        } else if at.col is .Some(from) {
+            let step = match down { 0 => "", 1 => "\x1b[B", _ => "\x1b[${down}B" }
+            if col > from {
+                step.push(if col - from == 1 { "\x1b[C" } else { "\x1b[${col - from}C" })
+            } else if from - col < 4 {
+                for _ in col..from { step.push("\x08") }
+            } else {
+                step.push("\x1b[${from - col}D")
+            }
+            if step.len() < best.len() { best = step }
+        }
+    }
+    p.out.push_str(best)
+    p.at = .Some(Cursor { row, col: .Some(col) })
+}
+
+/// Whether column `c` of a row looks as it did.
+priv fn same(row: [u8], new: Vec<Cell>, shown: [u8], old: Vec<Cell>, c: u64) -> bool {
+    c < old.len() && new[c].reverse == old[c].reverse
+        && row[new[c].start..new[c].end] == shown[old[c].start..old[c].end]
+}
+
+/// Whether terminals agree on the width of what is in column `c`. They do for ASCII and the common
+/// characters below, but not for all emoji, joined characters and newer scripts.
+priv fn is_sure(row: [u8], cells: Vec<Cell>, c: u64) -> bool {
+    if c >= cells.len() || cells[c].start == cells[c].end { return true }
+    if cells[c].end == cells[c].start + 1 { return true }
+    let count: u64 = 0
+    let sure = false
+    for ch in std.text.from_utf8_lossy(row[cells[c].start..cells[c].end]).chars() {
+        count += 1
+        // Latin, Greek, Cyrillic, dashes and dots, arrows, boxes and shapes, ticks, Braille, kana,
+        // Chinese characters and Hangul.
+        sure = ch >= 0xa1 && ch < 0x2b0 && ch != 0xad || ch >= 0x391 && ch < 0x482
+            || ch >= 0x2010 && ch < 0x2028 || ch >= 0x2190 && ch < 0x2200 || ch >= 0x2500 && ch < 0x25fd
+            || ch >= 0x2713 && ch < 0x2719 || ch >= 0x2800 && ch < 0x2900 || ch >= 0x3041 && ch < 0x3097
+            || ch >= 0x30a1 && ch < 0x30fb || ch >= 0x4e00 && ch < 0xa000 || ch >= 0xac00 && ch < 0xd7a4
+    }
+    count == 1 && sure
+}
+
+/// The cells of a row that `highlight` or `plain_row` made.
+priv fn row_cells(row: [u8]) -> Vec<Cell> {
+    let out: Vec<Cell> = Vec.with_capacity(row.len())
+    let reverse = false
+    let at: u64 = 0
+    while at < row.len() {
+        if row[at] == 0x1b {
+            // Either `\e[7m` or `\e[27m`.
+            reverse = row[at + 2] == 0x37
+            at += if reverse { 4 } else { 5 }
+            continue
+        }
+        let end = at + 1
+        while end < row.len() && row[end] & 0xc0 == 0x80 { end += 1 }
+        let width: u64 = 1
+        if end > at + 1 {
+            for ch in std.text.from_utf8_lossy(row[at..end]).chars() { width = std.text.char_width(ch) }
+        }
+        if width == 0 && !out.is_empty() {
+            let last = out.len() - 1
+            while last > 0 && out[last].start == out[last].end { last -= 1 }
+            out[last].end = end
+        } else {
+            out.push(Cell { start: at, end, reverse })
+            for _ in 1..width { out.push(Cell { start: end, end, reverse }) }
+        }
+        at = end
+    }
+    out
+}

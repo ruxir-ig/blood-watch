@@ -97,7 +97,8 @@ priv fn watch(o: Options, mut signals: Signals, mut screen: Screen) -> u8 needs 
             std.sys.Stdio.eprintln("blood-watch: only the first 16 MiB of each run are kept")
             warned = true
         }
-        let changed = screen.update(move result.output, note(status))
+        let clock = if screen.active && o.title { note(status) } else { "" }
+        let changed = screen.update(move result.output, clock)
         if screen.active {
             screen.paint(mut signals)?
         } else {

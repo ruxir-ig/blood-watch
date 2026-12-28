@@ -19,7 +19,7 @@ pub struct Screen {
     previous: Option<std.bytes.Bytes> = .None
     /// Whether a run has finished, so that `output` is real.
     ran: bool = false
-    /// The rows as last sent to the terminal.
+    /// The rows that the terminal shows.
     painted: Vec<std.bytes.Bytes> = []
     /// Terminal settings to put back.
     saved: Option<std.os.SockValue> = .None
@@ -66,7 +66,7 @@ pub fn Screen.leave(mut scr: Screen) needs { std.os.Libc } {
 pub fn Screen.update(mut scr: Screen, move output: std.bytes.Bytes, note: str) -> bool {
     let changed = scr.ran && scr.output.view_of() != output.view_of()
     let old = std.mem.replace(mut scr.output, move output)
-    if scr.ran { scr.previous = .Some(old) }
+    if scr.ran && scr.differences { scr.previous = .Some(old) }
     scr.ran = true
     scr.note = note.clone()
     changed
@@ -90,57 +90,60 @@ pub fn Screen.refresh(mut scr: Screen, mut s: Signals) needs { std.os.Libc, std.
     }
 }
 
-/// Sends the rows that differ from what the terminal already shows.
+/// Sends what differs from what the terminal already shows.
 pub fn Screen.paint(mut scr: Screen, mut s: Signals) needs { std.os.Libc, std.os.EpollSys } fails { std.os.Errno } {
     if !scr.active { return }
     let size = std.os.term_winsize(1)?
     let cols = if size.cols == 0 { 80 } else { size.cols.to_u64() }
     let frame = scr.rows(if size.rows == 0 { 24 } else { size.rows.to_u64() }, cols)
-    let out = std.bytes.Bytes.new()
-    for i in 0..std.num.max(frame.len(), scr.painted.len()) {
-        let row: [u8] = if i < frame.len() { frame[i].view_of() } else { [] }
-        let shown: [u8] = if i < scr.painted.len() { scr.painted[i].view_of() } else { [] }
-        if row == shown { continue }
-        out.push_str("\x1b[${i + 1};1H")
-        if row.is_empty() { out.push_str("\x1b[K") } else { out.push_bytes(row) }
-    }
-    scr.painted = frame
+    let out = redraw(scr.painted, frame, cols)
+    scr.painted = move frame
     s.write_out(out.view_of())?
+}
+
+/// A row without highlights. Skips the work per character when the part that fits is plain ASCII,
+/// including the byte after it, which could be a mark on the last character.
+priv fn plain_row(line: [u8], cols: u64) -> std.bytes.Bytes {
+    for b in line[0..std.num.min(line.len(), cols + 1)] {
+        if b < 0x20 || b >= 0x7f { return highlight(line_cells(line, cols), .None) }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(line[0..std.num.min(line.len(), cols)])
+    out
 }
 
 /// The whole screen, a row each, without blank rows at the end.
 pub fn Screen.rows(scr: Screen, height: u64, cols: u64) -> Vec<std.bytes.Bytes> {
     let out: Vec<std.bytes.Bytes> = []
     if scr.title is .Some(title) {
-        out.push(highlight(header(title, scr.note, cols), .None, cols))
+        out.push(highlight(header(title, scr.note, cols), .None))
         if height > 1 { out.push(std.bytes.Bytes.new()) }
     }
     let room = height - std.num.min(out.len(), height)
-    let now = visible(scr.output.view_of(), room, cols)
-    let before: Option<Vec<Vec<str>>> = .None
-    if scr.differences && scr.previous is .Some(old) { before = .Some(visible(old.view_of(), room, cols)) }
-    let count = now.len()
-    if before is .Some(old) { count = std.num.max(count, old.len()) }
-    let blank: Vec<str> = []
-    for i in 0..count {
-        let row = if i < now.len() { now[i] } else { blank }
-        out.push(match before {
-            .Some(old) => highlight(row, .Some(if i < old.len() { old[i].clone() } else { [] }), cols),
-            .None => highlight(row, .None, cols),
-        })
+    let output = scr.output.view_of()
+    let now = lines(output, room)
+    if scr.previous is .Some(previous) {
+        let old = previous.view_of()
+        let before = lines(old, room)
+        for i in 0..std.num.max(now.len(), before.len()) {
+            let line: [u8] = if i < now.len() { output[now[i].start..now[i].end] } else { [] }
+            let was: [u8] = if i < before.len() { old[before[i].start..before[i].end] } else { [] }
+            out.push(if line == was {
+                plain_row(line, cols)
+            } else {
+                highlight(line_cells(line, cols), .Some(line_cells(was, cols)))
+            })
+        }
+    } else {
+        for line in now { out.push(plain_row(output[line.start..line.end], cols)) }
     }
     out
 }
 
-/// The cells of the lines that fit.
-priv fn visible(output: [u8], height: u64, cols: u64) -> Vec<Vec<str>> {
-    let out: Vec<Vec<str>> = []
-    for line in lines(output, height) {
-        // Enough for a row of long characters, without decoding megabytes that don't fit.
-        let end = std.num.min(line.end, line.start + cols * 64 + 4096)
-        out.push(cells(printable(output[line.start..end]), cols))
-    }
-    out
+/// The cells of the part of `line` that fits.
+priv fn line_cells(line: [u8], cols: u64) -> Vec<str> {
+    // Enough for a row of long characters, without decoding megabytes that don't fit.
+    cells(printable(line[0..std.num.min(line.len(), cols * 64 + 4096)]), cols)
 }
 
 /// `title` on the left and `note` on the right, which goes first when there is no room for both.
