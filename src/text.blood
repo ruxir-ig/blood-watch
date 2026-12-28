@@ -47,7 +47,7 @@ pub fn cells(text: str, cols: u64) -> Vec<str> {
     for c in text.chars() {
         if c == 9 {
             let stop = std.num.min((out.len() / 8 + 1) * 8, cols)
-            while out.len() < stop { out.push(" ") }
+            for _ in out.len()..stop { out.push(" ") }
             if out.len() == cols { break }
             continue
         }

@@ -17,7 +17,7 @@ no shell in between. For pipes and globs, start one:
   blood-watch sh -c 'ls | wc -l'
 
 The pause starts when the command exits, so a slow command never overlaps itself.
-When standard output is not a terminal, each run's output is written unchanged.
+When piped, output has no header and a missing final newline is added.
 
 Exit status: that of the last run with --count or -e, 0 when -g saw a change,
 124 when --count ran out first, 126 or 127 when the command can't be run, 128+N
@@ -129,7 +129,7 @@ priv fn note(status: u8) -> str needs { std.sys.Clock } {
         let t = std.time.local(std.sys.Clock.wall())?.time
         "${two(t.hour)}:${two(t.minute)}:${two(t.second)}"
     } catch {
-        std.sys.IoError { .. } => "",
+        std.sys.IoError { .. } => "--:--:--",
     }
     if status == 0 { time } else { "exit $status  $time" }
 }

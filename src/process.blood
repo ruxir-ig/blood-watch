@@ -91,7 +91,7 @@ pub fn Signals.write_out(mut s: Signals, bytes: [u8]) needs { std.os.Libc, std.o
         try {
             at = at + std.os.Libc.write(1, bytes[at..end])?.to_u64()
         } catch {
-            std.os.Errno { code } if code == std.os.EINTR || code == std.os.EAGAIN => (),
+            std.os.Errno { code } if code == std.os.EINTR || code == std.os.EAGAIN => continue,
             e => fail e,
         }
     }
@@ -99,7 +99,7 @@ pub fn Signals.write_out(mut s: Signals, bytes: [u8]) needs { std.os.Libc, std.o
 
 /// Runs `command` in a session of its own and collects its output until it exits. Whatever it
 /// leaves in its process group is killed. Returns `.None` when a signal asked us to end.
-/// `on_wake` runs after each signal, to redraw the screen.
+/// Refresh the screen on signals, even while waiting for the child to finish.
 pub fn run(command: Vec<std.bytes.Bytes>, mut s: Signals, mut screen: Screen) -> Option<Run> needs { std.os.Libc, std.os.EpollSys, std.sys.ProcSys, std.sys.Process, std.sys.Env, Spawn } fails { std.os.Errno, std.sys.IoError, CannotRun } {
     let ends = std.sys.PipePair { read: 0, write: 0 }
     let _ = std.sys.ProcSys.pipe2(mut ends, std.os.O_CLOEXEC)?
@@ -140,12 +140,12 @@ pub fn run(command: Vec<std.bytes.Bytes>, mut s: Signals, mut screen: Screen) ->
     .None
 }
 
-/// Reads once. Returns `false` at the end of the output or when there is none to read.
+/// Return false only at EOF. A transient read error must leave the pipe in the poll set.
 priv fn read_some(fd: i32, mut chunk: Vec<u8>, mut out: Run) -> bool needs { std.os.Libc } fails { std.os.Errno } {
     let n = try {
         std.os.Libc.read(fd, mut chunk)?.to_u64()
     } catch {
-        std.os.Errno { code } if code == std.os.EINTR || code == std.os.EAGAIN => 0,
+        std.os.Errno { code } if code == std.os.EINTR || code == std.os.EAGAIN => return true,
         e => fail e,
     }
     let keep = std.num.min(n, OUTPUT_LIMIT - out.output.len())
@@ -174,7 +174,7 @@ priv fn reap(pid: i32) needs { std.sys.ProcSys } fails { std.os.Errno } {
             let _ = std.sys.ProcSys.wait(pid, mut status, 0)?
             return
         } catch {
-            std.os.Errno { code } if code == std.os.EINTR => (),
+            std.os.Errno { code } if code == std.os.EINTR => continue,
             e => fail e,
         }
     }
