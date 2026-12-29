@@ -223,6 +223,7 @@ priv fn Pen.row(mut p: Pen, i: u64, row: [u8], shown: [u8]) {
         if new.len < p.cols && old.len > 0 { p.erase() }
         return
     }
+    if first < std.num.min(new.len, old.len) && p.slide(i, first, row, new.cell(first).start, shown, old.cell(first).start) { return }
     let c = first
     while c < end {
         if same(row, new, shown, old, c) {
@@ -242,6 +243,43 @@ priv fn Pen.row(mut p: Pen, i: u64, row: [u8], shown: [u8]) {
         p.go(i, new.len)
         p.erase()
     }
+}
+
+/// Makes the rest of a row fit by inserting or deleting characters at column `first`, where the rows
+/// start to differ, and draws the row. `at` and `was` are the bytes of that column. Returns false when
+/// that saves nothing, or when the rest is not printable ASCII.
+priv fn Pen.slide(mut p: Pen, i: u64, first: u64, row: [u8], at: u64, shown: [u8], was: u64) -> bool {
+    let (new, old) = (row[at..], shown[was..])
+    // The sequence takes up to four bytes, and a gap more to cross up to four.
+    let most = alike(new, old) + 8
+    if most >= new.len().to_i64() { return false }
+    let by: i64 = 0
+    for n in 1u64..5 {
+        if n < new.len() && alike(new[n..], old) > most {
+            most = alike(new[n..], old)
+            by = n.to_i64()
+        }
+        if n < old.len() && alike(new, old[n..]) > most {
+            most = alike(new, old[n..])
+            by = 0 - n.to_i64()
+        }
+    }
+    if by == 0 || !is_plain(new) || !is_plain(old) || std.bytes.count_byte(shown[0..was], 0x1b) > 0 { return false }
+    p.reverse(false)
+    p.go(i, first)
+    let after = std.bytes.Bytes.with_capacity(shown.len() + 8)
+    after.push_bytes(shown[0..was])
+    if by > 0 {
+        p.control(by.to_u64(), 0x40)
+        for _ in 0..by { after.push_byte(32) }
+        after.push_bytes(old)
+        after.truncate(std.num.min(after.len(), was + p.cols - first))
+    } else {
+        p.control((0 - by).to_u64(), 0x50)
+        after.push_bytes(old[(0 - by).to_u64()..])
+    }
+    if after.view_of() != row { p.row(i, row, after.view_of()) }
+    true
 }
 
 priv fn Pen.reverse(mut p: Pen, on: bool) {
@@ -401,11 +439,15 @@ priv fn scalar(row: [u8], at: u64) -> (u32, u64) {
     (c, at + more + 1)
 }
 
+priv fn is_plain(text: [u8]) -> bool {
+    let plain = true
+    for b in text { if b < 0x20 || b >= 0x7f { plain = false } }
+    plain
+}
+
 /// The cells of a row that `highlight` or `plain_row` made.
 priv fn row_cells(row: [u8]) -> Row {
-    let plain = true
-    for b in row { if b < 0x20 || b >= 0x7f { plain = false } }
-    if plain { return Row { cells: [], len: row.len() } }
+    if is_plain(row) { return Row { cells: [], len: row.len() } }
     let out: Vec<Cell> = Vec.with_capacity(row.len())
     let reverse = false
     let at: u64 = 0

@@ -59,6 +59,15 @@ def screen(data, height=24, cols=80):
                         if r < row or row <= r - by <= height}
                 if col != 1:
                     col = None  # Terminals differ about the column, so drawing here must fail.
+            elif op in '@P':
+                # The rest of the row moves right around blanks, or left over deleted characters.
+                line = rows.setdefault(row, [])
+                by = args[0] or 1
+                if op == 'P':
+                    del line[col - 1:col - 1 + by]
+                else:
+                    line[col - 1:] = [(' ', reverse)] * by + line[col - 1:]
+                    del line[cols:]
             elif op == 'G':
                 col = args[0] or 1
             elif op == 'A':
@@ -376,6 +385,19 @@ for tag in build queue tests; do echo "$tag $n passed"; done"""
                 shown, _ = self.play(frames, *args, size=(8, 24))
                 self.assertEqual([shown.get(i, ('',))[0] for i in range(1, 9)],
                                  [(row + [''])[0].rstrip() for row in [r.splitlines() for r in rows]])
+
+    def test_rest_of_a_row_moves_sideways(self):
+        def rows(jobs, percent):
+            return [f'● {jobs} jobs are running on every worker', f'{percent}% of the backup is done, please wait']
+        frames = [rows(9, 98), rows(10, 99), rows(11, 100), rows(9, 7)]
+        for args in (), ('-d',):
+            with self.subTest(args=args):
+                self.log.unlink(missing_ok=True)
+                shown, raw = self.play(['\n'.join(f) + '\n' for f in frames], *args, size=(4, 34))
+                self.assertEqual([shown[1][0], shown[2][0]], [row[:34].rstrip() for row in frames[-1]])
+                if not args:
+                    self.assertEqual(raw.count(b'running'), 1)
+                    self.assertEqual(raw.count(b'backup'), 1)
 
     def test_log_with_header(self):
         self.start('-n0.1', '--count=6', 'sh', '-c',

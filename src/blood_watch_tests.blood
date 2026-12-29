@@ -124,6 +124,20 @@ test "characters of uncertain width are redrawn to the end of the row" {
     assert change("1 ok 🚀", "2 ok 🚀", 20) == "\x1b[H2"
 }
 
+test "the rest of a row moves instead of being sent again" {
+    let (nine, ten) = ("up 9 seconds in total", "up 10 seconds in total")
+    assert change(nine, ten, 30) == "\x1b[1;4H\x1b[@10"
+    assert change(ten, nine, 30) == "\x1b[1;4H\x1b[P9"
+    // The screen cuts off the last character, and shows it again later.
+    assert change(nine, "up 10 seconds in tota", 21) == "\x1b[1;4H\x1b[@10"
+    assert change("up 10 seconds in tota", nine, 21) == "\x1b[1;4H\x1b[P9\x1b[21Gl"
+    // Characters of two columns stay whole.
+    assert change("界 9 seconds in total", "界 10 seconds in total", 30) == "\x1b[1;4H\x1b[@10"
+    assert change("9 seconds in 界 total", "10 seconds in 界 total", 30) == "\x1b[H10 seconds in 界 total"
+    // Too little to gain.
+    assert change("9 ok", "10 ok", 30) == "\x1b[H10 ok"
+}
+
 test "rows are reached without relying on the last column" {
     let old = rows_of(["a1", "b1", "c1"])
     assert redraw(old, rows_of(["a2", "b2", "c2"]), 24, 9, .None).out.to_str()? == "\x1b[1;2H2\x08\n2\x08\n2"
