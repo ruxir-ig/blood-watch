@@ -88,9 +88,10 @@ priv fn start(o: Options) -> u8 needs { std.os.Libc, std.os.EpollSys, std.sys.Pr
 priv fn watch(o: Options, mut signals: Signals, mut screen: Screen) -> u8 needs { std.os.Libc, std.os.EpollSys, std.sys.ProcSys, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, Spawn } fails { std.os.Errno, std.sys.IoError, CannotRun } {
     let runs: u64 = 0
     let warned = false
+    let command = Command.new(o.command)
     screen.paint(mut signals)?
     while true {
-        let .Some(result) = run(o.command, mut signals, mut screen)? else { return 0 }
+        let .Some(result) = run(command, mut signals, mut screen)? else { return 0 }
         runs = runs + 1
         let status = result.status
         if result.truncated && !warned && !screen.active {
