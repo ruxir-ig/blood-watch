@@ -36,28 +36,36 @@ Arguments pass directly to the command. Your shell expands `*` and `$HOME` once 
 
 ## How much does a redraw cost?
 
-![Nineteen one-line scrolls used 1,520 bytes in blood-watch and 1,653 in watch.](docs/benchmark.png)
+![blood-watch. 86.2% less CPU on a 60 × 250 scrolling log. Median watcher cpu per refresh. Current Blood 405 µs, Previous Blood 2,945 µs. Excludes the command. System watch used 2,852 µs. 6 pairs  /  15 updates each.](docs/benchmark.png)
 
-When a log advances by one line, most of the previous frame is still on screen. The renderer can move the matching rows and fill in the gaps. It compares the cost in terminal bytes with editing individual cells and sends the shorter sequence. It tracks the cursor across frames and resets its position after a resize. The search for matching rows is bounded.
+On a 60-row, 250-column scrolling log, CPU time per refresh fell **86.2%** from the previous Blood version. The watcher reuses buffers and checks moved rows without copying a screen for every possible shift.
 
-On this laptop, 19 one-line scrolls cost 1,520 bytes, down from 7,551 for the [previous build](https://github.com/ruxir-ig/blood-watch/tree/16caa8ca406f977f5a253f169100d61c835bb266). That’s 8% fewer update bytes than procps-ng watch 4.0.8. Including the first paint, the totals were 2,696 bytes for this build and 2,913 for stock watch.
-
-| Workload | Stock | Previous | Current | Rounds |
+| Workload | Stock | Before | After | Rounds |
 |---|---:|---:|---:|---:|
-| Log, one row up | 1,653 B | 7,551 B | 1,520 B | 6 |
-| Log, two rows up | 3,154 B | 7,672 B | 2,907 B | 2 |
-| Log, one row down | 1,976 B | 7,551 B | 1,547 B | 2 |
-| Log, one row up with `-d` | 3,264 B | 8,863 B | 2,324 B | 2 |
-| One counter | 267 B | 153 B | 46 B | 2 |
-| 16 counters | 2,140 B | 1,608 B | 1,021 B | 2 |
-| No changes | 0 B | 0 B | 0 B | 2 |
-| 16 counters with `-d` | 2,719 B | 1,945 B | 1,291 B | 2 |
+| Log, 60 × 250 | 2,852.1 | 2,944.8 | 405.4 | 6 |
+| Log, 24 × 90 | 666.1 | 985.5 | 332.6 | 6 |
+| Counters, 60 × 250 | 3,287.6 | 1,676.7 | 825.8 | 6 |
 
-Each row shows median bytes after the first paint. One round runs stock, previous and current once each. The primary test used every possible ordering. The other rows used two opposite orders. Stock watch ran with `-x`. All three ran a 16-line ASCII command with `-n 0.1 -t` in a 90×24 pseudo-terminal with `TERM=xterm-256color`. Each session checked the text of all 20 frames in libvterm and verified terminal settings after exit.
+Times are microseconds of watcher CPU per update, excluding the command. Stock is procps-ng `watch -x`. Each of six orders runs 15 updates per program. Try `python3 bench/cpu.py` to measure locally.
 
-See [the eight renderer trials](bench/TRIALS.md) for the alternatives. The renderer remembers its cursor position between frames. If another process writes to the same terminal, resize it to force a repaint. Large screens limit how far the program searches for matching rows. These results measure terminal traffic. A smaller update can take more CPU to plan. Terminals configured for double-width ambiguous characters may position some changes incorrectly.
+### Bytes sent to the terminal
 
-The host ran CachyOS, Linux 7.4 and Blood 0.0.25 on a Core i7-13620H with the balanced profile on AC power.
+| Workload | Stock | Before | After | Rounds |
+|---|---:|---:|---:|---:|
+| Log, one row up | 1,653 | 1,520 | 1,520 | 6 |
+| Log, two rows up | 3,154 | 2,907 | 2,907 | 2 |
+| Log, one row down | 1,976 | 1,547 | 1,547 | 2 |
+| Log, one row up with `-d` | 3,264 | 2,324 | 2,324 | 2 |
+| One counter | 267 | 46 | 46 | 2 |
+| 16 counters | 2,140 | 1,021 | 1,021 | 2 |
+| No change | 0 | 0 | 0 | 2 |
+| 16 counters with `-d` | 2,719 | 1,291 | 1,291 | 2 |
+
+Each run used 19 updates after the first frame, a 24 × 90 terminal and a 100 ms interval. All 1,200 frames across 60 sessions matched the expected visible text in libvterm. In the first row, 1,330 of the 1,520 bytes are new text. Both Blood versions already sent the same amount.
+
+A complete screen of random text can use slightly more bytes than before. Large command outputs can use substantially more memory than system `watch` because Blood retains the captured output.
+
+Measurements include the [starting build](https://github.com/ruxir-ig/blood-watch/tree/638dfae49f90a94c8a758ec31477275275a31227) and the updated build on a Core i7-13620H running CachyOS and Blood 0.0.25. See [five optimization rounds](bench/rounds.md) for the changes and rejected experiments.
 
 ## Screen and process behavior
 
