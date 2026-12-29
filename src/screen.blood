@@ -20,6 +20,8 @@ pub struct Screen {
     note: str = ""
     output: std.bytes.Bytes = std.bytes.Bytes.new()
     previous: Option<std.bytes.Bytes> = .None
+    /// The buffer of an output that is no longer needed, for the next run to fill.
+    spare: std.bytes.Bytes = std.bytes.Bytes.new()
     /// Whether a run has finished, so that `output` is real.
     ran: bool = false
     /// The rows that the terminal shows.
@@ -72,7 +74,11 @@ pub fn Screen.leave(mut scr: Screen) needs { std.os.Libc } {
 pub fn Screen.update(mut scr: Screen, move output: std.bytes.Bytes, note: str) -> bool {
     let changed = scr.ran && scr.output.view_of() != output.view_of()
     let old = std.mem.replace(mut scr.output, move output)
-    if scr.ran && scr.differences { scr.previous = .Some(old) }
+    if scr.ran && scr.differences {
+        scr.spare = std.mem.replace(mut scr.previous, .Some(move old)) ?? std.bytes.Bytes.new()
+    } else {
+        scr.spare = move old
+    }
     scr.ran = true
     scr.note = note.clone()
     changed

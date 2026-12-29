@@ -80,7 +80,7 @@ struct Shift { start: u64, end: u64, up: i64 }
 enum Way { Plain, Hold, Bottom }
 
 /// How many bytes and rows one search for moved lines may compare, so that it stays quick on a huge
-/// screen. Enough for shifts of any size on 78 full rows of 80 columns.
+/// screen. Enough for shifts of any size on 112 full rows of 80 columns.
 const SEARCH: u64 = 1_024_000
 
 /// The shift that saves the most text, of those within reach.

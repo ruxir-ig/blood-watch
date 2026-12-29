@@ -137,9 +137,10 @@ pub fn run(command: Command, mut s: Signals, mut screen: Screen) -> Option<Run> 
         defer close_raw(ends.write)
         spawn(command, ends.write, s.inherited)?
     }
-    // Only our end: the command shares the flags of the other one.
-    std.os.fcntl_nonblocking(ends.read, true)?
-    let out = Run { output: std.bytes.Bytes.new(), truncated: false, status: 0 }
+    // Only our end: the command shares the flags of the other one. A new pipe has none to keep.
+    let _ = std.os.Libc.fcntl(ends.read, std.os.F_SETFL, std.os.O_NONBLOCK)?
+    let out = Run { output: std.mem.take(mut screen.spare), truncated: false, status: 0 }
+    out.output.clear()
     let fd = ends.read
     while true {
         screen.refresh(mut s)?
