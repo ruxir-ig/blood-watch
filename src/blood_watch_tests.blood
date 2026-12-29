@@ -18,7 +18,7 @@ priv fn complaint(line: str) -> str {
 }
 
 priv fn row(now: str, before: str, cols: u64) -> str {
-    highlight(cells(now, cols), .Some(cells(before, cols))).to_str() ?? "?"
+    highlight(cells(std.bytes.of_str(now), cols), cells(std.bytes.of_str(before), cols)).to_str() ?? "?"
 }
 
 test "options end where the command starts" {
@@ -60,12 +60,12 @@ test "escape sequences and control characters are dropped" {
 }
 
 test "cells follow terminal columns" {
-    assert cells("a\tb", 20).len() == 9
-    assert cells("a\tb", 5).len() == 5
-    assert cells("界x", 3).len() == 3
+    assert cells(std.bytes.of_str("a\tb"), 20).len == 9
+    assert cells(std.bytes.of_str("a\tb"), 5).len == 5
+    assert cells(std.bytes.of_str("界x"), 3).len == 3
     // A wide character that would cross the edge is left out.
-    assert cells("a界", 2).len() == 1
-    assert cells("e\u{301}x", 9).len() == 2
+    assert cells(std.bytes.of_str("a界"), 2).len == 1
+    assert cells(std.bytes.of_str("e\u{301}x"), 9).len == 2
 }
 
 test "changed cells are highlighted" {

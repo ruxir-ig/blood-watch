@@ -7,10 +7,21 @@ pub struct Line { start: u64, end: u64 }
 enum Scan { Text, Escape, Csi, Payload }
 
 /// `line` without escape sequences and control characters, except tabs. Invalid UTF-8 becomes U+FFFD.
-pub fn printable(line: [u8]) -> str {
-    let out = ""
+pub fn printable(line: [u8]) -> str { clean(line).into_str_lossy() }
+
+priv fn clean(line: [u8]) -> std.bytes.Bytes {
+    let ascii = true
+    for b in line { if b >= 0x80 { ascii = false } }
+    if ascii { return clean_text(line) }
+    clean_text(std.bytes.of_str(std.text.from_utf8_lossy(line)))
+}
+
+priv fn clean_text(line: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(line.len())
     let state = Scan.Text
-    for c in std.text.from_utf8_lossy(line).chars() {
+    let at: u64 = 0
+    while at < line.len() {
+        let (c, end) = scalar(line, at)
         match state {
             .Text => {
                 state = match c {
@@ -19,7 +30,11 @@ pub fn printable(line: [u8]) -> str {
                     0x90 | 0x98 | 0x9d | 0x9e | 0x9f => .Payload,
                     _ => .Text,
                 }
-                if c == 9 || (c >= 0x20 && !(c >= 0x7f && c < 0xa0)) { out.push(std.text.from_scalar(c)) }
+                if c == 9 || (c >= 0x20 && !(c >= 0x7f && c < 0xa0)) {
+                    // Most characters come in long runs of ASCII.
+                    while end < line.len() && line[end] >= 0x20 && line[end] < 0x7f { end += 1 }
+                    out.push_bytes(line[at..end])
+                }
             },
             .Escape => {
                 state = match c {
@@ -36,55 +51,108 @@ pub fn printable(line: [u8]) -> str {
                 if c == 0x1b { state = .Escape } else if c == 7 || c == 0x9c { state = .Text }
             },
         }
+        at = end
     }
     out
 }
 
-/// `text` as terminal cells, at most `cols`: one entry per column. A wide character is followed by
-/// an empty entry, and combining marks join the character before them.
-pub fn cells(text: str, cols: u64) -> Vec<str> {
-    let out: Vec<str> = []
-    for c in text.chars() {
-        if c == 9 {
-            let stop = std.num.min((out.len() / 8 + 1) * 8, cols)
-            for _ in out.len()..stop { out.push(" ") }
-            if out.len() == cols { break }
-            continue
-        }
-        let ch = std.text.from_scalar(c)
-        let width = std.text.char_width(c)
-        if width == 0 {
-            let last = out.len()
-            while last > 0 && out[last - 1].is_empty() { last = last - 1 }
-            // The limit keeps a line of endless combining marks small.
-            if last > 0 && out[last - 1].len() < 32 { out[last - 1].push(ch) }
-            continue
-        }
-        if out.len() + width > cols { break }
-        out.push(move ch)
-        for _ in 1..width { out.push("") }
+/// Text in `len` terminal columns. Column `c` holds the bytes from `starts[c]` up to the start of the
+/// next, or byte `c` when `starts` is empty, as for printable ASCII. The second column of a wide
+/// character is empty, and combining marks join the character before them.
+pub struct Cells { text: std.bytes.Bytes, starts: Vec<u64>, len: u64 }
+
+/// `text` as terminal cells, at most `cols`.
+pub fn cells(text: [u8], cols: u64) -> Cells {
+    let room = std.num.min(text.len(), cols)
+    let out = Cells { text: std.bytes.Bytes.with_capacity(room), starts: [], len: room }
+    // The byte after the part that fits could be a mark on the last character.
+    if is_plain(text[0..std.num.min(text.len(), cols + 1)]) {
+        out.text.push_bytes(text[0..room])
+        return out
     }
+    out.starts.reserve(room)
+    let at: u64 = 0
+    // Where the last character starts.
+    let last: u64 = 0
+    while at < text.len() {
+        let (c, end) = scalar(text, at)
+        if c == 9 {
+            let stop = std.num.min((out.starts.len() / 8 + 1) * 8, cols)
+            for _ in out.starts.len()..stop {
+                last = out.text.len()
+                out.starts.push(last)
+                out.text.push_byte(32)
+            }
+            if out.starts.len() == cols { break }
+        } else {
+            let width = if c >= 0x20 && c < 0x7f { 1 } else { std.text.char_width(std.text.Char(c)) }
+            if width == 0 {
+                // The limit keeps a line of endless combining marks small.
+                if !out.starts.is_empty() && out.text.len() - last < 32 {
+                    out.text.push_bytes(text[at..end])
+                    let c = out.starts.len()
+                    while c > 0 && out.starts[c - 1] > last {
+                        c -= 1
+                        out.starts[c] = out.text.len()
+                    }
+                }
+            } else {
+                if out.starts.len() + width > cols { break }
+                last = out.text.len()
+                out.starts.push(last)
+                out.text.push_bytes(text[at..end])
+                for _ in 1..width { out.starts.push(out.text.len()) }
+            }
+        }
+        at = end
+    }
+    out.len = out.starts.len()
     out
+}
+
+/// Where column `c` starts, or the end of the text for the column after the last.
+@inline
+priv fn Cells.start(t: Cells, c: u64) -> u64 {
+    if t.starts.is_empty() { c } else if c < t.starts.len() { t.starts[c] } else { t.text.len() }
 }
 
 /// The terminal text for a row, with cells that differ from `before` in reverse video.
-pub fn highlight(now: Vec<str>, before: Option<Vec<str>>) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.new()
-    let width = now.len()
-    if before is .Some(old) { width = std.num.max(width, old.len()) }
+pub fn highlight(now: Cells, before: Cells) -> std.bytes.Bytes {
+    let text = now.text.view_of()
+    let old = before.text.view_of()
+    let out = std.bytes.Bytes.with_capacity(text.len() + 64)
+    // Where the run of cells starts that all changed, or all didn't.
+    let from: u64 = 0
     let on = false
-    for i in 0..width {
-        let cell: view str = if i < now.len() { now[i] } else { " " }
+    for i in 0..std.num.max(now.len, before.len) {
+        let cell: [u8] = if i < now.len { text[now.start(i)..now.start(i + 1)] } else { [32] }
+        // The second column of a wide character goes with the first.
         if cell.is_empty() { continue }
-        let changed = if before is .Some(old) { i >= old.len() || old[i] != cell } else { false }
+        let changed = i >= before.len || !same_bytes(cell, old[before.start(i)..before.start(i + 1)])
         if changed != on {
+            push_cells(mut out, now, from, i)
             out.push_str(if changed { "\x1b[7m" } else { "\x1b[27m" })
             on = changed
+            from = i
         }
-        out.push_str(cell)
     }
+    push_cells(mut out, now, from, std.num.max(now.len, before.len))
     if on { out.push_str("\x1b[27m") }
     out
+}
+
+/// Quicker than `==` for a cell, which is almost always one byte.
+@inline
+priv fn same_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+/// Columns after the last are blank.
+priv fn push_cells(mut out: std.bytes.Bytes, t: Cells, from: u64, to: u64) {
+    if from < t.len { out.push_bytes(t.text.view_of()[t.start(from)..t.start(std.num.min(to, t.len))]) }
+    for _ in std.num.max(from, t.len)..to { out.push_byte(32) }
 }
 
 /// Where the first `limit` lines of `output` are. A final newline does not start another line.

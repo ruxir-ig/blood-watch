@@ -114,7 +114,7 @@ pub fn Screen.paint(mut scr: Screen, mut s: Signals) needs { std.os.Libc, std.os
 /// including the byte after it, which could be a mark on the last character.
 priv fn plain_row(line: [u8], cols: u64) -> std.bytes.Bytes {
     for b in line[0..std.num.min(line.len(), cols + 1)] {
-        if b < 0x20 || b >= 0x7f { return highlight(line_cells(line, cols), .None) }
+        if b < 0x20 || b >= 0x7f { return line_cells(line, cols).text }
     }
     let out = std.bytes.Bytes.new()
     out.push_bytes(line[0..std.num.min(line.len(), cols)])
@@ -125,7 +125,7 @@ priv fn plain_row(line: [u8], cols: u64) -> std.bytes.Bytes {
 pub fn Screen.rows(scr: Screen, height: u64, cols: u64) -> Vec<std.bytes.Bytes> {
     let out: Vec<std.bytes.Bytes> = []
     if scr.title is .Some(title) {
-        out.push(highlight(header(title, scr.note, cols), .None))
+        out.push(header(title, scr.note, cols))
         if height > 1 { out.push(std.bytes.Bytes.new()) }
     }
     let room = height - std.num.min(out.len(), height)
@@ -140,7 +140,7 @@ pub fn Screen.rows(scr: Screen, height: u64, cols: u64) -> Vec<std.bytes.Bytes> 
             out.push(if line == was {
                 plain_row(line, cols)
             } else {
-                highlight(line_cells(line, cols), .Some(line_cells(was, cols)))
+                highlight(line_cells(line, cols), line_cells(was, cols))
             })
         }
     } else {
@@ -150,16 +150,18 @@ pub fn Screen.rows(scr: Screen, height: u64, cols: u64) -> Vec<std.bytes.Bytes> 
 }
 
 /// The cells of the part of `line` that fits.
-priv fn line_cells(line: [u8], cols: u64) -> Vec<str> {
+priv fn line_cells(line: [u8], cols: u64) -> Cells {
     // Enough for a row of long characters, without decoding megabytes that don't fit.
-    cells(printable(line[0..std.num.min(line.len(), cols * 64 + 4096)]), cols)
+    cells(clean(line[0..std.num.min(line.len(), cols * 64 + 4096)]), cols)
 }
 
 /// `title` on the left and `note` on the right, which goes first when there is no room for both.
-priv fn header(title: str, note: str, cols: u64) -> Vec<str> {
-    if note.is_empty() || cols < note.len() + 20 { return cells(title, cols) }
-    let left = cells(title, cols - note.len() - 2)
-    while left.len() < cols - note.len() { left.push(" ") }
-    for c in cells(note, cols) { left.push(c.clone()) }
-    left
+priv fn header(title: str, note: str, cols: u64) -> std.bytes.Bytes {
+    let text = std.bytes.of_str(title)
+    if note.is_empty() || cols < note.len() + 20 { return cells(text, cols).text }
+    let left = cells(text, cols - note.len() - 2)
+    let out = left.text.clone()
+    for _ in left.len..cols - note.len() { out.push_byte(32) }
+    out.push_str(note)
+    out
 }
