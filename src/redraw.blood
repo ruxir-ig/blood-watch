@@ -5,40 +5,63 @@ namespace blood_watch
 @derive(Copy)
 struct Cell { start: u64, end: u64, reverse: bool }
 
+/// The cells of a row. A row of printable ASCII has none listed: each byte is a column.
+struct Row { cells: Vec<Cell>, len: u64 }
+
+@inline
+priv fn Row.cell(r: Row, c: u64) -> Cell {
+    if r.cells.is_empty() { Cell { start: c, end: c + 1, reverse: false } } else { r.cells[c] }
+}
+
 /// Where the cursor is. `col` is `.None` when terminals may disagree about it: after a character in
 /// the last column, and after text of uncertain width.
 @derive(Copy)
 pub struct Cursor { row: u64, col: Option<u64> }
 
+/// A row that is blank, in a list of which painted row each row of the terminal shows.
+const BLANK: u64 = std.u64.MAX
+
 /// Draws `frame` on a screen that shows the `painted` rows, `height` by `cols`. The result holds the
 /// terminal input and where it leaves the cursor, which was `at` before.
 pub fn redraw(painted: Vec<std.bytes.Bytes>, frame: Vec<std.bytes.Bytes>, height: u64, cols: u64, at: Option<Cursor>) -> Pen {
-    let best = Pen { cols, at }
-    best.rows(painted, frame)
-    // Moving a line and filling the gap would take at least this much.
-    if best.out.len() < 8 { return best }
-    // Lines may have moved, as in a log or a list. Move them on the terminal when that is shorter.
+    let shown: Vec<u64> = Vec.with_capacity(painted.len())
+    for i in 0..painted.len() { shown.push(i) }
+    let best: Option<Pen> = .None
+    let least = std.u64.MAX
     let moved = Pen { cols, at }
-    let shown = painted.clone()
     for _ in 0..4 {
-        let .Some(shift) = find_shift(shown, frame) else { break }
-        let found: Option<(Pen, Vec<std.bytes.Bytes>)> = .None
+        // Lines may have moved, as in a log or a list. Move them on the terminal when that is shorter.
+        let .Some(shift) = find_shift(painted, shown, frame) else { break }
+        let found: Option<(Pen, Vec<u64>)> = .None
         for way in [Way.Plain, .Hold, .Bottom] {
             if way == .Bottom && (shift.start > 0 || shift.up < 0) { continue }
             let pen = moved.clone()
             let after = pen.shift(shown, shift, way, height)
             let whole = pen.clone()
-            whole.rows(after, frame)
-            if whole.out.len() < best.out.len() {
-                best = move whole
+            whole.rows(painted, after, frame, least)
+            if whole.out.len() < least {
+                least = whole.out.len()
+                best = .Some(move whole)
                 found = .Some((move pen, move after))
             }
         }
         let .Some((pen, after)) = found else { break }
         moved = pen
         shown = after
+        // Moving a line and filling the gap would take at least this much.
+        if least < moved.out.len() + 8 { break }
     }
-    best
+    let still = Pen { cols, at }
+    let all: Vec<u64> = Vec.with_capacity(painted.len())
+    for i in 0..painted.len() { all.push(i) }
+    still.rows(painted, all, frame, least)
+    if best is .Some(pen) && still.out.len() >= least { return pen }
+    still
+}
+
+/// What row `i` of the terminal shows.
+priv fn seen(painted: Vec<std.bytes.Bytes>, shown: Vec<u64>, i: u64) -> [u8] from { painted } {
+    if i < shown.len() && shown[i] != BLANK { painted[shown[i]].view_of() } else { [] }
 }
 
 pub struct Pen {
@@ -56,40 +79,52 @@ struct Shift { start: u64, end: u64, up: i64 }
 @derive(Copy, std.Eq)
 enum Way { Plain, Hold, Bottom }
 
-/// How many bytes and rows one search for moved lines may compare, so that it stays quick on a huge screen.
-/// Enough for shifts of any size on 39 full rows of 80 columns.
-const SEARCH: u64 = 256_000
+/// How many bytes and rows one search for moved lines may compare, so that it stays quick on a huge
+/// screen. Enough for shifts of any size on 78 full rows of 80 columns.
+const SEARCH: u64 = 1_024_000
 
 /// The shift that saves the most text, of those within reach.
-priv fn find_shift(shown: Vec<std.bytes.Bytes>, frame: Vec<std.bytes.Bytes>) -> Option<Shift> {
+priv fn find_shift(painted: Vec<std.bytes.Bytes>, shown: Vec<u64>, frame: Vec<std.bytes.Bytes>) -> Option<Shift> {
     let best: Option<Shift> = .None
-    let most: i64 = 0
     let count = shown.len().to_i64()
-    let kept: Vec<i64> = []
-    let size: u64 = 1
+    let kept: Vec<i64> = Vec.with_capacity(frame.len())
+    // What the rows up to each one could save.
+    let could: Vec<i64> = Vec.with_capacity(frame.len() + 1)
+    could.push(0)
+    let work: u64 = 0
     for i in 0..frame.len() {
-        // A blank row takes work too.
-        size += frame[i].len() + 1
-        kept.push(if i < shown.len() { alike(frame[i].view_of(), shown[i].view_of()) } else { 0 })
+        let row = frame[i].view_of()
+        kept.push(alike(row, seen(painted, shown, i)))
+        could.push(could[i] + row.len().to_i64() - kept[i])
     }
-    // Both directions, and always at least one line.
-    let reach = std.num.max(SEARCH / size / 2, 1).to_i64()
-    for up in std.num.max(1 - frame.len().to_i64(), 0 - reach)..std.num.min(count, reach + 1) {
-        if up == 0 { continue }
-        // The run of rows with the largest sum.
-        let sum: i64 = 0
-        let start: u64 = 0
-        for i in 0..frame.len() {
-            let from = i.to_i64() + up
-            if from >= 0 && from < count { sum += alike(frame[i].view_of(), shown[from.to_u64()].view_of()) }
-            sum -= kept[i]
-            if from < 0 || from >= count || sum <= 0 {
-                sum = 0
-                start = i + 1
-            } else if sum > most {
-                most = sum
-                best = .Some(Shift { start, end: i + 1, up })
+    // A move takes at least three bytes, and trying it on a screen full of changes takes time.
+    let most = std.num.max(3, could[frame.len()] / 64)
+    // Short moves first, up before down: they keep the most rows.
+    for by in 1..std.num.max(frame.len(), shown.len()).to_i64() {
+        for up in [by, 0 - by] {
+            let start = if up < 0 { std.num.min(by.to_u64(), frame.len()) } else { 0 }
+            let end = std.num.clamp(count - up, start.to_i64(), frame.len().to_i64()).to_u64()
+            if could[end] - could[start] <= most { continue }
+            // The run of rows with the largest sum.
+            let sum: i64 = 0
+            for i in start..end {
+                // No run starts with a row that is already right.
+                if sum == 0 && could[i] == could[i + 1] {
+                    start = i + 1
+                    continue
+                }
+                let row = frame[i].view_of()
+                work += row.len() + 1
+                sum += alike(row, seen(painted, shown, (i.to_i64() + up).to_u64())) - kept[i]
+                if sum <= 0 {
+                    sum = 0
+                    start = i + 1
+                } else if sum > most {
+                    most = sum
+                    best = .Some(Shift { start, end: i + 1, up })
+                }
             }
+            if work > SEARCH { return best }
         }
     }
     best
@@ -97,14 +132,19 @@ priv fn find_shift(shown: Vec<std.bytes.Bytes>, frame: Vec<std.bytes.Bytes>) -> 
 
 /// How many bytes of `a` are in the same place in `b`.
 priv fn alike(a: [u8], b: [u8]) -> i64 {
-    if a == b { return a.len().to_i64() }
-    let count: i64 = 0
-    for i in 0..std.num.min(a.len(), b.len()) { if a[i] == b[i] { count += 1 } }
-    count
+    let end = std.num.min(a.len(), b.len())
+    let count: u64 = 0
+    let at: u64 = 0
+    while at + 32 <= end {
+        count += (std.simd.u8x32.load(a, at) == std.simd.u8x32.load(b, at)).bitmask().popcount().to_u64()
+        at += 32
+    }
+    for i in at..end { if a[i] == b[i] { count += 1 } }
+    count.to_i64()
 }
 
 /// Moves lines on the terminal and returns the rows it then shows.
-priv fn Pen.shift(mut p: Pen, shown: Vec<std.bytes.Bytes>, s: Shift, way: Way, height: u64) -> Vec<std.bytes.Bytes> {
+priv fn Pen.shift(mut p: Pen, shown: Vec<u64>, s: Shift, way: Way, height: u64) -> Vec<u64> {
     if s.up > 0 {
         let by = s.up.to_u64()
         if way == .Bottom {
@@ -121,39 +161,41 @@ priv fn Pen.shift(mut p: Pen, shown: Vec<std.bytes.Bytes>, s: Shift, way: Way, h
     }
 }
 
-priv fn Pen.delete_lines(mut p: Pen, rows: Vec<std.bytes.Bytes>, at: u64, by: u64) -> Vec<std.bytes.Bytes> {
+priv fn Pen.delete_lines(mut p: Pen, rows: Vec<u64>, at: u64, by: u64) -> Vec<u64> {
     p.go(at, 0)
-    p.out.push_str(times("M", by))
+    p.control(by, 0x4d)
     without(rows, at, by)
 }
 
-priv fn without(rows: Vec<std.bytes.Bytes>, at: u64, by: u64) -> Vec<std.bytes.Bytes> {
-    let out: Vec<std.bytes.Bytes> = []
-    for i in 0..rows.len() { if i < at || i >= at + by { out.push(rows[i].clone()) } }
+priv fn without(rows: Vec<u64>, at: u64, by: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..rows.len() { if i < at || i >= at + by { out.push(rows[i]) } }
     out
 }
 
 /// Lines pushed past the last row of the screen are gone.
-priv fn Pen.insert_lines(mut p: Pen, rows: Vec<std.bytes.Bytes>, at: u64, by: u64, height: u64) -> Vec<std.bytes.Bytes> {
+priv fn Pen.insert_lines(mut p: Pen, rows: Vec<u64>, at: u64, by: u64, height: u64) -> Vec<u64> {
     p.go(at, 0)
-    p.out.push_str(times("L", by))
-    let out: Vec<std.bytes.Bytes> = []
+    p.control(by, 0x4c)
+    let out: Vec<u64> = []
     for i in 0..std.num.min(std.num.max(rows.len(), at) + by, height) {
         if i >= at && i < at + by {
-            out.push(std.bytes.Bytes.new())
+            out.push(BLANK)
         } else {
             let from = if i < at { i } else { i - by }
-            out.push(if from < rows.len() { rows[from].clone() } else { std.bytes.Bytes.new() })
+            out.push(if from < rows.len() { rows[from] } else { BLANK })
         }
     }
     out
 }
 
-priv fn Pen.rows(mut p: Pen, painted: Vec<std.bytes.Bytes>, frame: Vec<std.bytes.Bytes>) {
-    for i in 0..std.num.max(frame.len(), painted.len()) {
+/// Draws the rows that changed. Gives up when that takes `limit` bytes.
+priv fn Pen.rows(mut p: Pen, painted: Vec<std.bytes.Bytes>, shown: Vec<u64>, frame: Vec<std.bytes.Bytes>, limit: u64) {
+    for i in 0..std.num.max(frame.len(), shown.len()) {
+        if p.out.len() >= limit { return }
         let row: [u8] = if i < frame.len() { frame[i].view_of() } else { [] }
-        let shown: [u8] = if i < painted.len() { painted[i].view_of() } else { [] }
-        if row != shown { p.row(i, row, shown) }
+        let was = seen(painted, shown, i)
+        if row != was { p.row(i, row, was) }
     }
     p.reverse(false)
 }
@@ -163,21 +205,22 @@ priv fn Pen.row(mut p: Pen, i: u64, row: [u8], shown: [u8]) {
     let new = row_cells(row)
     let old = row_cells(shown)
     let first: u64 = 0
-    while first < new.len() && same(row, new, shown, old, first) { first += 1 }
-    let end = new.len()
-    if new.len() >= old.len() {
+    while first < new.len && same(row, new, shown, old, first) { first += 1 }
+    let end = new.len
+    if new.len >= old.len {
         while end > first && same(row, new, shown, old, end - 1) { end -= 1 }
     }
     // Look one cell past the change, because a terminal can join a character to the one before it.
     let odd: u64 = 0
+    if new.cells.is_empty() && old.cells.is_empty() { odd = end + 1 }
     while odd <= end && is_sure(row, new, odd) && is_sure(shown, old, odd) { odd += 1 }
     if odd <= end {
         // Start where the column is still certain, and draw everything after it.
         let start = std.num.min(first, odd)
         p.go(i, start)
-        for c in start..new.len() { p.draw(row, new[c]) }
+        for c in start..new.len { p.draw(row, new.cell(c)) }
         p.at = .Some(Cursor { row: i, col: .None })
-        if new.len() < p.cols && !old.is_empty() { p.erase() }
+        if new.len < p.cols && old.len > 0 { p.erase() }
         return
     }
     let c = first
@@ -187,13 +230,16 @@ priv fn Pen.row(mut p: Pen, i: u64, row: [u8], shown: [u8]) {
             continue
         }
         p.go_over(i, c, row, new)
-        p.draw(row, new[c])
-        c += 1
-        while c < new.len() && new[c].start == new[c].end { c += 1 }
+        // The rest of a wide character counts as changed when its start did.
+        while c < end && !same(row, new, shown, old, c) {
+            p.draw(row, new.cell(c))
+            c += 1
+            while c < new.len && is_rest(new, c) { c += 1 }
+        }
         p.at = .Some(Cursor { row: i, col: if c < p.cols { .Some(c) } else { .None } })
     }
-    if new.len() < old.len() {
-        p.go(i, new.len())
+    if new.len < old.len {
+        p.go(i, new.len)
         p.erase()
     }
 }
@@ -218,19 +264,20 @@ priv fn Pen.erase(mut p: Pen) {
 
 /// Moves to a column of `row`. Repeats the unchanged cells before it when that is no longer than a
 /// move, counting the switches of reverse video.
-priv fn Pen.go_over(mut p: Pen, i: u64, col: u64, row: [u8], cells: Vec<Cell>) {
+priv fn Pen.go_over(mut p: Pen, i: u64, col: u64, row: [u8], cells: Row) {
     if p.at is .Some(at) && at.row == i && at.col is .Some(from) && from <= col && col - from <= 8 {
+        let skip = times(col - from)
         let repeat: u64 = 0
         let on = p.on
         for c in from..col + 1 {
-            if cells[c].reverse != on { repeat += switch(!on).len() }
-            on = cells[c].reverse
-            if c < col { repeat += cells[c].end - cells[c].start }
+            let cell = cells.cell(c)
+            if cell.reverse != on { repeat += switch(!on).len() }
+            on = cell.reverse
+            if c < col { repeat += cell.end - cell.start }
         }
-        let skip = times("C", col - from).len()
         if p.on != on { skip += switch(on).len() }
         if repeat <= skip {
-            for c in from..col { p.draw(row, cells[c]) }
+            for c in from..col { p.draw(row, cells.cell(c)) }
             return
         }
     }
@@ -239,75 +286,126 @@ priv fn Pen.go_over(mut p: Pen, i: u64, col: u64, row: [u8], cells: Vec<Cell>) {
 
 /// Moves the cursor with the shortest sequence that does not depend on an uncertain column.
 priv fn Pen.go(mut p: Pen, row: u64, col: u64) {
-    let best = if col > 0 {
-        "\x1b[${row + 1};${col + 1}H"
-    } else if row > 0 {
-        "\x1b[${row + 1}H"
-    } else {
-        "\x1b[H"
-    }
-    if p.at is .Some(at) {
-        let step = if row > at.row + 3 {
-            times("B", row - at.row)
-        } else if row >= at.row {
-            // Output processing is off, so this keeps the column.
-            "\n".repeat(row - at.row)
-        } else if row + 1 == at.row {
-            "\x1bM"
-        } else {
-            times("A", at.row - row)
-        }
-        let across = if col == 0 { "\r" } else { "\x1b[${col + 1}G" }
-        if at.col is .Some(from) {
-            let by = if col >= from {
-                times("C", col - from)
-            } else if from - col < 4 {
-                "\x08".repeat(from - col)
-            } else {
-                times("D", from - col)
-            }
-            if by.len() < across.len() { across = by }
-        }
-        step = "$across$step"
-        if step.len() < best.len() { best = step }
-    }
-    p.out.push_str(best)
+    // `\e[H`, with the row unless it is the first, and the column unless it is.
+    let absolute = 3 + if col > 0 { digits(row + 1) + 1 + digits(col + 1) } else if row > 0 { digits(row + 1) } else { 0 }
+    let was = p.at
     p.at = .Some(Cursor { row, col: .Some(col) })
+    if was is .Some(at) {
+        let (down, up) = (row - std.num.min(at.row, row), at.row - std.num.min(at.row, row))
+        // Output processing is off, so a newline keeps the column.
+        let step: u64 = if down > 3 { times(down) } else if down > 0 { down } else if up == 1 { 2 } else { times(up) }
+        let across: u64 = if col == 0 { 1 } else { 3 + digits(col + 1) }
+        let right: u64 = 0
+        let left: u64 = 0
+        let relative = false
+        if at.col is .Some(from) {
+            right = col - std.num.min(from, col)
+            left = from - std.num.min(from, col)
+            let by = if left > 0 && left < 4 { left } else { times(right + left) }
+            relative = by < across
+            if relative { across = by }
+        }
+        if across + step < absolute {
+            if !relative {
+                if col == 0 { p.out.push_byte(13) } else { p.control(col + 1, 0x47) }
+            } else if left > 0 && left < 4 {
+                for _ in 0..left { p.out.push_byte(8) }
+            } else if left > 0 {
+                p.control(left, 0x44)
+            } else if right > 0 {
+                p.control(right, 0x43)
+            }
+            if down > 3 {
+                p.control(down, 0x42)
+            } else if down > 0 {
+                for _ in 0..down { p.out.push_byte(10) }
+            } else if up == 1 {
+                p.out.push_str("\x1bM")
+            } else if up > 0 {
+                p.control(up, 0x41)
+            }
+            return
+        }
+    }
+    p.out.push_str("\x1b[")
+    if row > 0 || col > 0 { p.out.push_u64(row + 1) }
+    if col > 0 {
+        p.out.push_byte(0x3b)
+        p.out.push_u64(col + 1)
+    }
+    p.out.push_byte(0x48)
 }
 
-/// The control sequence that does `what` `n` times.
-priv fn times(what: str, n: u64) -> str {
-    match n { 0 => "", 1 => "\x1b[$what", _ => "\x1b[$n$what" }
+/// Sends the control sequence that does `what` `n` times.
+priv fn Pen.control(mut p: Pen, n: u64, what: u8) {
+    p.out.push_str("\x1b[")
+    if n > 1 { p.out.push_u64(n) }
+    p.out.push_byte(what)
+}
+
+/// How long that sequence is. None is needed for zero times.
+priv fn times(n: u64) -> u64 {
+    match n { 0 => 0, 1 => 3, _ => 3 + digits(n) }
+}
+
+priv fn digits(n: u64) -> u64 {
+    let count: u64 = 1
+    let rest = n
+    while rest > 9 {
+        rest = rest / 10
+        count += 1
+    }
+    count
 }
 
 /// Whether column `c` of a row looks as it did.
-priv fn same(row: [u8], new: Vec<Cell>, shown: [u8], old: Vec<Cell>, c: u64) -> bool {
-    if c >= old.len() { return !new[c].reverse && row[new[c].start..new[c].end] == [32] }
-    new[c].reverse == old[c].reverse
-        && row[new[c].start..new[c].end] == shown[old[c].start..old[c].end]
+priv fn same(row: [u8], new: Row, shown: [u8], old: Row, c: u64) -> bool {
+    let n = new.cell(c)
+    if c >= old.len { return !n.reverse && n.end == n.start + 1 && row[n.start] == 32 }
+    let o = old.cell(c)
+    if n.reverse != o.reverse || n.end - n.start != o.end - o.start { return false }
+    for i in 0..n.end - n.start { if row[n.start + i] != shown[o.start + i] { return false } }
+    true
+}
+
+/// Whether column `c` is the second one of a wide character.
+priv fn is_rest(r: Row, c: u64) -> bool {
+    let cell = r.cell(c)
+    cell.start == cell.end
 }
 
 /// Whether terminals agree on the width of what is in column `c`. They do for ASCII and the common
 /// characters below, but not for all emoji, joined characters and newer scripts.
-priv fn is_sure(row: [u8], cells: Vec<Cell>, c: u64) -> bool {
-    if c >= cells.len() || cells[c].start == cells[c].end { return true }
-    if cells[c].end == cells[c].start + 1 { return true }
-    let count: u64 = 0
-    let sure = false
-    for ch in std.text.from_utf8_lossy(row[cells[c].start..cells[c].end]).chars() {
-        count += 1
-        // Latin, Greek, Cyrillic, dashes and dots, arrows, boxes and shapes, ticks, Braille, kana,
-        // Chinese characters and Hangul.
-        sure = ch >= 0xa1 && ch < 0x2b0 && ch != 0xad || ch >= 0x391 && ch < 0x482
-            || ch >= 0x2010 && ch < 0x2028 || ch >= 0x2190 && ch < 0x2200 || ch >= 0x2500 && ch < 0x25fd
-            || ch >= 0x2713 && ch < 0x2719 || ch >= 0x2800 && ch < 0x2900 || ch >= 0x3041 && ch < 0x3097
-            || ch >= 0x30a1 && ch < 0x30fb || ch >= 0x4e00 && ch < 0xa000 || ch >= 0xac00 && ch < 0xd7a4
-    }
-    count == 1 && sure
+priv fn is_sure(row: [u8], r: Row, c: u64) -> bool {
+    if c >= r.len || r.cells.is_empty() { return true }
+    let cell = r.cells[c]
+    // The second column of a wide character is empty.
+    if cell.end <= cell.start + 1 { return true }
+    let (ch, end) = scalar(row, cell.start)
+    // Latin, Greek, Cyrillic, dashes and dots, arrows, boxes and shapes, ticks, Braille, kana,
+    // Chinese characters and Hangul.
+    end == cell.end && (ch >= 0xa1 && ch < 0x2b0 && ch != 0xad || ch >= 0x391 && ch < 0x482
+        || ch >= 0x2010 && ch < 0x2028 || ch >= 0x2190 && ch < 0x2200 || ch >= 0x2500 && ch < 0x25fd
+        || ch >= 0x2713 && ch < 0x2719 || ch >= 0x2800 && ch < 0x2900 || ch >= 0x3041 && ch < 0x3097
+        || ch >= 0x30a1 && ch < 0x30fb || ch >= 0x4e00 && ch < 0xa000 || ch >= 0xac00 && ch < 0xd7a4)
+}
+
+/// The character at byte `at` of valid UTF-8, and where it ends.
+priv fn scalar(row: [u8], at: u64) -> (u32, u64) {
+    let c = row[at].to_u32()
+    if c < 0x80 { return (c, at + 1) }
+    let more: u64 = if c < 0xe0 { 1 } else if c < 0xf0 { 2 } else { 3 }
+    // The first byte of a longer character holds fewer bits.
+    c = c & (0x3f >> more.to_u32())
+    for i in 1..more + 1 { c = c << 6 | (row[at + i] & 0x3f).to_u32() }
+    (c, at + more + 1)
 }
 
 /// The cells of a row that `highlight` or `plain_row` made.
-priv fn row_cells(row: [u8]) -> Vec<Cell> {
+priv fn row_cells(row: [u8]) -> Row {
+    let plain = true
+    for b in row { if b < 0x20 || b >= 0x7f { plain = false } }
+    if plain { return Row { cells: [], len: row.len() } }
     let out: Vec<Cell> = Vec.with_capacity(row.len())
     let reverse = false
     let at: u64 = 0
@@ -318,12 +416,8 @@ priv fn row_cells(row: [u8]) -> Vec<Cell> {
             at += if reverse { 4 } else { 5 }
             continue
         }
-        let end = at + 1
-        while end < row.len() && row[end] & 0xc0 == 0x80 { end += 1 }
-        let width: u64 = 1
-        if end > at + 1 {
-            for ch in std.text.from_utf8_lossy(row[at..end]).chars() { width = std.text.char_width(ch) }
-        }
+        let (ch, end) = scalar(row, at)
+        let width = if ch < 0x7f { 1 } else { std.text.char_width(std.text.Char(ch)) }
         if width == 0 && !out.is_empty() {
             let last = out.len() - 1
             while last > 0 && out[last].start == out[last].end { last -= 1 }
@@ -334,5 +428,6 @@ priv fn row_cells(row: [u8]) -> Vec<Cell> {
         }
         at = end
     }
-    out
+    let len = out.len()
+    Row { cells: move out, len }
 }
