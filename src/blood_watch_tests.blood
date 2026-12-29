@@ -166,6 +166,15 @@ test "lines that moved are not sent again" {
         == "\x1b[H\x1b[M\x1b[11G2\x08\n2"
 }
 
+test "similar lines move down as well as up" {
+    // Only a few characters of each row differ, far apart, so each row costs more than they do.
+    let rows: Vec<str> = []
+    for i in 0u64..17 { rows.push("worker-${10 + i}  pid ${1120 + i}  queue 000  cpu ${20 + i}%  memory ${512 + i} MiB  status ready") }
+    let (older, newer) = (rows_of(rows[0..16].to_vec()), rows_of(rows[1..17].to_vec()))
+    assert redraw(older, newer, 16, 90, .None).out.to_str()? == "\x1b[16H\n${rows[16]}"
+    assert redraw(newer, older, 16, 90, .None).out.to_str()? == "\x1b[H\x1b[L${rows[0]}"
+}
+
 test "moving lines is not worth it for a small change" {
     assert moves("1,2", "2,3", 24) == "\x1b[H2\r\n3"
     assert moves("same,same,same", "same,same,same", 24) == ""

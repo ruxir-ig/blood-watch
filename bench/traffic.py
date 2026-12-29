@@ -38,6 +38,7 @@ def containers(n):
 # The rows of a terminal with 90 columns, and the lines of run n.
 WORKLOADS = {
     'similar log, 16 of 24 rows': (24, lambda n: [worker(i + n) for i in range(16)]),
+    'similar log, newest first': (24, lambda n: [worker(UPDATES - n + i) for i in range(16)]),
     'log, 16 of 24 rows': (24, lambda n: [entry(i + n) for i in range(16)]),
     'log, all 24 rows': (24, lambda n: [entry(i + n) for i in range(24)]),
     'log, 3 lines per run': (24, lambda n: [entry(i + 3 * n) for i in range(24)]),

@@ -76,8 +76,9 @@ Bottleneck: a string for each column of any row with colors, highlights or chara
 | Highlights | 737,580 | 118,977 |
 | Other characters | 427,978 | 156,747 |
 
-- Kept: text is cleaned and measured as bytes, and runs of cells are copied at once. The search counts
-  what a move down would blank, which skips moves that can't pay off.
+- Kept: text is cleaned and measured as bytes, and runs of cells are copied at once.
+- Taken back later: the search counted what a move down would blank. That skipped moves that did pay off,
+  see [the correction](#correction-lines-that-move-down).
 - Rejected: keeping the cells of each row for later tries. 0.5% fewer instructions for more code.
 
 ## 5. Startup, memory and large output
@@ -91,6 +92,31 @@ Bottleneck: a string for each column of any row with colors, highlights or chara
 | Fill the buffer of an old output again | 7 MB output: 24% less memory, 9% less CPU time | yes |
 
 One run of `true` takes 0.96 ms instead of 1.19 ms, all from round 1. `--help` still takes 0.67 ms.
+
+## Correction: lines that move down
+
+Commits 7abf530 and 994881b, rounds 4 and 5, sent far too much when similar lines moved down. An
+independent check found it. 19 updates, 24x90, 16 rows like `worker-07  pid 1127  ...`, one new row on top:
+
+| Bytes | `watch` | Start | Rounds 1-3 | Rounds 4-5 | Fixed |
+|---|---:|---:|---:|---:|---:|
+| Newest line first | 1,976 | 1,547 | 1,547 | 7,133 | 1,547 |
+| Newest line first, `-d` | 3,668 | 2,353 | 2,353 | 8,203 | 2,353 |
+
+- Cause: round 4 charged a move down for the text it blanks, about 70 bytes here. The gain only counted
+  the 4 digits that differ in each row, not the cursor moves between them, so the move was never tried.
+- Why it was missed: the workload with the newest line first had lines with little in common.
+- Fix: the charge is gone. Moves are tried and compared by the bytes they really take, as before.
+- 12,000 generated screens, with lines moved up, down, in, out and around in seven kinds of text: 3,925,773
+  bytes at the start, 3,908,422 after round 5, 3,755,077 fixed, the same as after round 3. Round 5 was
+  more than 10% worse than the start on 934 of them, the fix on 45.
+- The charge did help in places: lines of random text with new ones between them now take 77,899 bytes
+  instead of 70,545 (79,509 at the start).
+- Cost: thousand instructions per update went from 112 to 138 for the log at 24x90 (1,569 at the start) and
+  from 422 to 466 at 60x250 (10,242). A new 60x250 screen stays at 2,900. The tables above show the rounds
+  as they were measured, without this fix.
+- Two tests now cover similar lines that move up and down. Both fail without the fix. 18 more random
+  sessions with 1,080 screens were right in libvterm and kitty.
 
 ## What is left
 
@@ -106,5 +132,7 @@ One run of `true` takes 0.96 ms instead of 1.19 ms, all from round 1. `--help` s
 
 - A completely new 60x250 screen of random text takes 0.4% more bytes (14,823 to 14,888), and `ps` took
   2,194 instead of 2,184.
+- 45 of the 12,000 generated screens take over 10% more bytes than at the start, the worst 1,301 instead
+  of 846. All screens together take 4% less.
 - Large output still needs memory: 19 MB for 7 MB of output, where `watch` stays at 3.5 MB.
 - The binary grew from 303 to 307 KB.

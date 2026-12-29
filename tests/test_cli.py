@@ -366,6 +366,19 @@ for tag in build queue tests; do echo "$tag $n passed"; done"""
                 self.assertEqual(raw.count(b'17 '), 0 if args else 1)
                 self.assertLess(len(raw), 1200 if args else 500)
 
+    def test_similar_lines_scroll_both_ways(self):
+        def rows(first):
+            return [f'worker-{i:02}  pid {1120 + i}  queue 000  cpu {i + 1:02}%  memory {512 + i:04} MiB  status ready'
+                    for i in range(first, first + 16)]
+        up = [rows(n) for n in range(13)]
+        for name, frames in ('up', up), ('down', up[::-1]):
+            for args, limit in ((), 2600), (('-d',), 3600):
+                with self.subTest(name, args=args):
+                    self.log.unlink(missing_ok=True)
+                    shown, raw = self.play(['\n'.join(f) + '\n' for f in frames], *args, size=(24, 90))
+                    self.assertEqual([shown[i][0] for i in range(1, 17)], frames[-1])
+                    self.assertLess(len(raw), limit)
+
     def test_moved_lines_end_like_a_fresh_screen(self):
         random = Random(4)
         def line():

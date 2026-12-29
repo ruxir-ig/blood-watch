@@ -88,17 +88,14 @@ priv fn find_shift(painted: Vec<std.bytes.Bytes>, shown: Vec<u64>, frame: Vec<st
     let best: Option<Shift> = .None
     let count = shown.len().to_i64()
     let kept: Vec<i64> = Vec.with_capacity(frame.len())
-    // What the rows before each one could save, and what they have.
+    // What the rows before each one could save.
     let could: Vec<i64> = Vec.with_capacity(frame.len() + 1)
-    let have: Vec<i64> = Vec.with_capacity(frame.len() + 1)
     could.push(0)
-    have.push(0)
     let work: u64 = 0
     for i in 0..frame.len() {
         let row = frame[i].view_of()
         kept.push(alike(row, seen(painted, shown, i)))
         could.push(could[i] + row.len().to_i64() - kept[i])
-        have.push(have[i] + kept[i])
     }
     // A move takes at least three bytes, and trying it on a screen full of changes takes time.
     let most = std.num.max(3, could[frame.len()] / 64)
@@ -111,9 +108,7 @@ priv fn find_shift(painted: Vec<std.bytes.Bytes>, shown: Vec<u64>, frame: Vec<st
             let run: Option<(u64, i64)> = .None
             for i in first..end {
                 work += 1
-                // Moving lines down leaves blank rows above them.
-                let fresh = if up < 0 { have[i - by.to_u64()] - have[i] } else { 0 }
-                let (start, sum) = if run is .Some(r) && r.1 > fresh { r } else { (i, fresh) }
+                let (start, sum) = if run is .Some(r) && r.1 > 0 { r } else { (i, 0i64) }
                 // No run starts with a row that is already right.
                 if start == i && could[i] == could[i + 1] || sum + could[end] - could[i] <= most {
                     if could[end] - could[i] <= most { break }
